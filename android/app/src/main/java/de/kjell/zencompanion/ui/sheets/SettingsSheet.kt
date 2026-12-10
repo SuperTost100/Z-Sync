@@ -161,20 +161,18 @@ fun SettingsSheet(
             title = {
                 Text(
                     text = stringResource(
-                        if (isDemo) R.string.demo_exit else R.string.settings_sign_out_dialog_title,
+                        if (isDemo) R.string.demo_exit_title else R.string.settings_sign_out_dialog_title,
                     ),
                     style = MaterialTheme.typography.headlineSmall,
                 )
             },
-            text = if (isDemo) {
-                null
-            } else {
-                {
-                    Text(
-                        text = stringResource(R.string.settings_sign_out_dialog_message),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
+            text = {
+                Text(
+                    text = stringResource(
+                        if (isDemo) R.string.demo_exit_message else R.string.settings_sign_out_dialog_message,
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
             },
             confirmButton = {
                 TextButton(

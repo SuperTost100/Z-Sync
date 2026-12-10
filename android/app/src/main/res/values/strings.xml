@@ -12,6 +12,8 @@
     <string name="demo_account_name">Sample data</string>
     <string name="demo_account_caption">Demonstration mode</string>
     <string name="demo_exit">Exit sample data</string>
+    <string name="demo_exit_title">Exit sample data?</string>
+    <string name="demo_exit_message">The sample spaces and tabs are removed. Your open pages and browsing history stay on this phone.</string>
     <string name="demo_logo_hint">App icon</string>
 
     <string name="legal_privacy">Privacy Policy</string>
