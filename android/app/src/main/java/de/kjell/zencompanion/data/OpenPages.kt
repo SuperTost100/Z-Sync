@@ -5,6 +5,9 @@ import de.kjell.zencompanion.util.PageTitle
 import de.kjell.zencompanion.util.moveOver
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
@@ -388,6 +391,8 @@ class OpenPagesStore(
         val ids = _pages.value.map { it.id }
         _pages.value = emptyList()
         _activeId.value = null
+        // Nothing still waiting may bring the list back.
+        cancelWrite(File(dir, FILE_NAME))
         dir.deleteRecursively()
         ids.forEach(onPageRemoved)
     }
@@ -494,20 +499,20 @@ class OpenPagesStore(
         synchronized(this) {
             val next = transform(_pages.value)
             _pages.value = next
-            dir.mkdirs()
-            val temp = File(dir, "$FILE_NAME.tmp")
-            // A full disk must not take the app down: the list in memory still
-            // holds and the next write tries again.
-            val written = runCatching {
-                temp.writeText(encode(persisted(next)))
-                temp.moveOver(File(dir, FILE_NAME))
-            }.getOrDefault(false)
-            if (!written) temp.delete()
+            scheduleWrite(File(dir, FILE_NAME), next)
         }
     }
 
+    /**
+     * Writes the list now if a change is still waiting, and returns once it
+     * is on disk: the app is going to the background and may not come back.
+     */
+    fun writeNow() = flushWrite(File(dir, FILE_NAME))
+
     private fun read(): List<OpenPage> {
         val file = File(dir, FILE_NAME)
+        // A list another store of this folder left waiting lands first.
+        flushWrite(file)
         if (!file.exists()) return emptyList()
         // A damaged file loses the list, not the app.
         return runCatching { decode(file.readText()) }.getOrDefault(emptyList())
@@ -520,6 +525,51 @@ class OpenPagesStore(
         private const val FILE_NAME = "pages.json"
 
         @Volatile private var shared: OpenPagesStore? = null
+
+        /**
+         * Every list write runs on this one thread, off the main thread, so
+         * none overtakes an earlier one.
+         */
+        internal val writer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "open-pages-writer").apply { isDaemon = true }
+        }
+
+        /** The newest list waiting for each file. A burst of changes writes it once. */
+        private val waiting = HashMap<File, List<OpenPage>>()
+
+        /**
+         * How long a change waits for the next one. A process killed within
+         * it loses that change; going to the background writes at once.
+         */
+        private const val WRITE_DELAY_MS = 250L
+
+        private fun scheduleWrite(file: File, pages: List<OpenPage>) {
+            val first = synchronized(waiting) { waiting.put(file, pages) == null }
+            if (first) writer.schedule({ performWrite(file) }, WRITE_DELAY_MS, TimeUnit.MILLISECONDS)
+        }
+
+        private fun flushWrite(file: File) {
+            writer.submit { performWrite(file) }.get()
+        }
+
+        /** Drops what waits for [file], once any write under way has finished. */
+        private fun cancelWrite(file: File) {
+            writer.submit { synchronized(waiting) { waiting.remove(file) } }.get()
+        }
+
+        private fun performWrite(file: File) {
+            val pages = synchronized(waiting) { waiting.remove(file) } ?: return
+            file.parentFile?.mkdirs()
+            val temp = File(file.parentFile, "${file.name}.tmp")
+            // A full disk must not take the app down: the list in memory still
+            // holds and the next write tries again. The rename is atomic, so a
+            // reader finds the old list or the new one, never half of one.
+            val written = runCatching {
+                temp.writeText(encode(persisted(pages)))
+                temp.moveOver(file)
+            }.getOrDefault(false)
+            if (!written) temp.delete()
+        }
 
         fun shared(context: Context): OpenPagesStore =
             shared ?: synchronized(this) {

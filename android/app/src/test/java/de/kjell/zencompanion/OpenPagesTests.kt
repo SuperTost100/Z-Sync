@@ -470,6 +470,62 @@ class OpenPagesTests {
     }
 
     @Test
+    fun closeAllIsNotUndoneByAWriteStillWaiting() {
+        val dir = java.io.File(folder.root, "pages")
+        val pages = store(dir)
+        val page = pages.open(a)
+        pages.promote(page.id) { exit }
+        // The list waits for the writer's short delay; it must not come back
+        // once everything was closed.
+        pages.update(page.id, b, "B")
+
+        pages.closeAll()
+        Thread.sleep(600)
+
+        assertFalse(dir.exists())
+    }
+
+    @Test
+    fun goingToTheBackgroundWritesTheListAtOnce() {
+        val pages = store()
+        val page = pages.open(a)
+        pages.promote(page.id) { exit }
+
+        pages.writeNow()
+
+        val written = java.io.File(folder.root, "pages.json").readText()
+        assertEquals(listOf(page.id), OpenPagesStore.decode(written).map { it.id })
+        assertFalse(java.io.File(folder.root, "pages.json.tmp").exists())
+    }
+
+    /**
+     * Changes made while the writer is busy are written once, with the newest
+     * list: the first list to reach the disk is already the last one.
+     */
+    @Test
+    fun aBurstOfChangesWritesTheNewestListOnce() {
+        val file = java.io.File(folder.root, "pages.json")
+        val pages = store()
+        // The writer is busy with something else meanwhile. Nothing here may
+        // wait for it, as reading or a flush would.
+        val gate = java.util.concurrent.CountDownLatch(1)
+        OpenPagesStore.writer.submit { gate.await() }
+        try {
+            val page = pages.open(a)
+            pages.promote(page.id) { exit }
+            pages.update(page.id, b, "B")
+            pages.update(page.id, c, "C")
+            assertFalse(file.exists())
+        } finally {
+            gate.countDown()
+        }
+        val deadline = System.currentTimeMillis() + 5_000
+        while (!file.exists() && System.currentTimeMillis() < deadline) Thread.sleep(10)
+
+        assertEquals(c, OpenPagesStore.decode(file.readText()).single().url)
+    }
+
+    @Test
     fun privatePagesKeepTheirOwnProfileThroughARestart() {
         val pages = listOf(
             OpenPage(id = "a", url = "https://a.example/", title = "A", keptAt = 1L, lastUsedAt = 1L, privateProfile = "private-1"),

@@ -952,6 +952,7 @@ class BrowserPages(
             saveHistory(it)
         }
         store.promote(::exit)
+        store.writeNow()
     }
 
     /** A page that stays is saved now: the app can end without saying so. */
@@ -990,6 +991,7 @@ class BrowserPages(
     fun appWentToBackground() {
         store.promote(::exit)
         store.markActiveUsed()
+        store.writeNow()
         BrowserHistory.saveNow()
         sessions.values.forEach(::saveHistory)
         keptShotsToDisk()
