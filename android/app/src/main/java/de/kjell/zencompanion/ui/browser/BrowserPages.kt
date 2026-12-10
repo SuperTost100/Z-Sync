@@ -4,11 +4,16 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.SystemClock
+import android.view.PixelCopy
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -38,6 +43,7 @@ import de.kjell.zencompanion.ui.BrowserRepository
 import de.kjell.zencompanion.ui.browser.translation.PageTranslationFactory
 import de.kjell.zencompanion.ui.browser.translation.PageTranslator
 import de.kjell.zencompanion.ui.components.openURLInApp
+import de.kjell.zencompanion.ui.screens.activity
 import de.kjell.zencompanion.ui.screens.pageHost
 import de.kjell.zencompanion.util.PageTitle
 import de.kjell.zencompanion.util.moveOver
@@ -176,6 +182,11 @@ class PageSession(
     var shotAlt: ImageBitmap? = null
     /** Bumped when [shot] is let go, so a load still under way does not bring it back. */
     var shotGeneration = 0
+    /**
+     * Bumped for each picture asked for, so a copy still on its way when a
+     * newer picture is asked for is dropped. Main thread only.
+     */
+    var shotTicket = 0
     /**
      * A card out of range asked for its picture to go while the picture was
      * still in memory or on its way to disk. Main thread only.
@@ -379,6 +390,9 @@ class BrowserPages(
     /** The session on screen. Compose state, so a swipe can end in one frame. */
     var active by mutableStateOf<PageSession?>(null)
         private set
+
+    /** Whether the screen shows its page alone, so its picture can be copied off it. */
+    internal val barePage = BarePage()
 
     /**
      * A page was opened before the content-blocking question was answered.
@@ -1056,11 +1070,87 @@ class BrowserPages(
     // MARK: - Pictures
 
     /**
-     * Draws what the page shows right now. Only the WebView is drawn, so the
-     * bar and menus never end up in it.
+     * Takes what the page shows right now. Only the page is taken, so the bar
+     * and menus never end up in it.
+     *
+     * Drawing a WebView renders the whole page in software on the main thread,
+     * a hitch of tens of milliseconds right as the overview opens or a swipe
+     * starts. So while the screen shows the page alone, its pixels are copied
+     * off the screen instead, and the picture arrives a moment later; otherwise
+     * the page is drawn as before.
      */
     fun capture(session: PageSession) {
-        drawShot(session)
+        if (!copyShot(session)) drawShot(session)
+    }
+
+    /**
+     * Asks the system for the window's pixels where the page sits, scaled down
+     * on the render thread on the way ([PixelCopy]), and says whether the copy
+     * is on its way. Only when the screen has shown the page alone for a while
+     * (see [BarePage]) and the view is whole in the window: the copy is
+     * whatever the window shows there.
+     */
+    private fun copyShot(session: PageSession): Boolean {
+        val view = session.webView ?: return false
+        val window = view.context.activity()?.window
+        val decor = window?.peekDecorView()
+        val at = IntArray(2).also(view::getLocationInWindow)
+        val width = view.width
+        val height = view.height
+        val parent = view.parent as? ViewGroup
+        val copyable = canCopyPicture(
+            bare = barePage.showsBare(session.id, SystemClock.uptimeMillis()),
+            sameWindow = decor != null && view.rootView === decor,
+            // In the background, or under the shade or a dialog, the window's
+            // last frame may be older than the page.
+            shown = view.isShown && view.windowVisibility == View.VISIBLE && view.hasWindowFocus(),
+            hardwareDrawn = view.isHardwareAccelerated,
+            besideShown = parent != null && (0 until parent.childCount).any {
+                val child = parent.getChildAt(it)
+                child !== view && child.visibility == View.VISIBLE
+            },
+            left = at[0],
+            top = at[1],
+            width = width,
+            height = height,
+            windowWidth = decor?.width ?: 0,
+            windowHeight = decor?.height ?: 0,
+        )
+        if (!copyable || window == null) return false
+        val scale = minOf(1f, SHOT_WIDTH_PX.toFloat() / width)
+        val bitmap = runCatching {
+            Bitmap.createBitmap((width * scale).toInt(), (height * scale).toInt(), Bitmap.Config.RGB_565)
+        }.getOrNull() ?: return false
+        val ticket = ++session.shotTicket
+        val source = Rect(at[0], at[1], at[0] + width, at[1] + height)
+        return try {
+            PixelCopy.request(window, source, bitmap, { result ->
+                copied(session, ticket, bitmap, width, height, result == PixelCopy.SUCCESS)
+            }, Handler(Looper.getMainLooper()))
+            true
+        } catch (_: IllegalArgumentException) {
+            // No surface to copy from (the window is still being set up).
+            false
+        }
+    }
+
+    /** A copy came back, on the main thread. The blank check runs off it. */
+    private fun copied(session: PageSession, ticket: Int, bitmap: Bitmap, width: Int, height: Int, success: Boolean) {
+        if (ticket != session.shotTicket || sessions[session.id] !== session) return
+        if (!success) {
+            // The system could not give these pixels: drawn as before instead.
+            drawShot(session)
+            return
+        }
+        io.launch {
+            val flat = bitmap.isFlatColour()
+            launchOnMain {
+                if (sessions[session.id] !== session) return@launchOnMain
+                if (keepsArrivingPicture(ticket, session.shotTicket, flat, session.shot != null)) {
+                    keepShot(session, bitmap, width, height)
+                }
+            }
+        }
     }
 
     /**
@@ -1077,6 +1167,8 @@ class BrowserPages(
         val width = view.width
         val height = view.height
         if (width <= 0 || height <= 0) return false
+        // Newer than any copy still on its way.
+        session.shotTicket++
         val scale = minOf(1f, SHOT_WIDTH_PX.toFloat() / width)
         val bitmap = runCatching {
             Bitmap.createBitmap((width * scale).toInt(), (height * scale).toInt(), Bitmap.Config.RGB_565)
@@ -1091,6 +1183,12 @@ class BrowserPages(
         // trade it for a blank. A page with no picture at all still gets this
         // one, since there is nothing better for it to show.
         if (session.shot != null && bitmap.isFlatColour()) return false
+        keepShot(session, bitmap, width, height)
+        return true
+    }
+
+    /** [bitmap], of a page laid out at [width]×[height], becomes the page's picture. */
+    private fun keepShot(session: PageSession, bitmap: Bitmap, width: Int, height: Int) {
         // The screen turned: the picture the card was showing is of the other
         // shape, and the one being drawn is of this one. Keep both, so a page
         // that is asleep by the time it turns back can still show that shape.
@@ -1108,7 +1206,6 @@ class BrowserPages(
         } else {
             shotBitmaps[session.id] = bitmap
         }
-        return true
     }
 
     /**

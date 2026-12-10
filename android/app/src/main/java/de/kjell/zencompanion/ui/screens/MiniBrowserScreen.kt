@@ -21,6 +21,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.inputmethod.InputMethodManager
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -2137,6 +2138,38 @@ private fun BrowserPageScreen(
             }
         }
     }
+
+    // The page's picture is copied off the screen while nothing of the
+    // browser lies over the page, and drawn the slow way otherwise: the copy
+    // takes in whatever is there (see `BrowserPages.capture`). Sheets and
+    // dialogs are windows of their own and never in it.
+    val pageCovered = !pageVisible ||
+        session.isBlank(state) ||
+        pages.peek != null ||
+        drawerOpen ||
+        requests.isFullscreen ||
+        hitMenu != null ||
+        state.menuExpanded ||
+        state.isAddressFocused ||
+        recede > 0f ||
+        state.findVisible ||
+        state.readerArticle != null ||
+        state.pageError != null ||
+        state.showPinBanner ||
+        state.notice != null ||
+        state.actionNotice != null ||
+        downloadTasks.isNotEmpty() ||
+        imeVisible
+    // The bar's room and the pane's width: when they change, the page's edges move.
+    val pageLayout = (if (chromeShown) reservedHeight else 0.dp) to paneWidth
+    val spacesDrawer = LocalSpacesDrawer.current
+    SideEffect {
+        pages.barePage.composed(session.id, pageCovered, pageLayout, SystemClock.uptimeMillis()) {
+            // Moved by the finger between frames, so read when the picture is taken.
+            pageSwipe.value == 0f && (spacesDrawer?.progress ?: 0f) == 0f
+        }
+    }
+    DisposableEffect(pages) { onDispose { pages.barePage.left() } }
 
     // Behind the page: the tab switcher's fog while a new page is still
     // empty, and while a loaded page steps back for the address. Otherwise it
