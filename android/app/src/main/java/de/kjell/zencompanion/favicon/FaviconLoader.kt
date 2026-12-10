@@ -8,6 +8,7 @@ import de.kjell.zencompanion.util.PageTitle
 import de.kjell.zencompanion.util.moveOver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -47,8 +48,13 @@ object FaviconLoader {
     private const val MAX_CANDIDATES = 8
     /** A failed key is retried after this, so one blip does not hide an icon for the session. */
     private const val FAILED_TTL_MS = 60_000L
+    /** A site that answered without a usable icon is asked again after this. */
+    private const val NO_ICON_TTL_MS = 24 * 60 * 60 * 1000L
     private const val USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36"
+
+    /** Tests answer requests here in place of the network. */
+    internal var openConnection: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection }
 
     private val executor: ExecutorService = Executors.newFixedThreadPool(MAX_CONCURRENT) { r ->
         Thread(r, "favicon-loader").apply { isDaemon = true; priority = Thread.MIN_PRIORITY + 1 }
@@ -74,10 +80,18 @@ object FaviconLoader {
         memoryCache.evictAll()
         synchronized(this) {
             failures.clear()
+            noIcon.clear()
             resolved.clear()
             indexLoaded = true
             diskDir?.listFiles()?.forEach { it.delete() }
+            diskBytes = null
         }
+    }
+
+    /** Lookups that failed are tried again on the next request (pull to refresh). */
+    fun forgetFailures() {
+        failures.clear()
+        noIcon.clear()
     }
 
     /** iOS `NSCache` parity: a ~20 MB byte budget, not a fixed count. */
@@ -88,6 +102,12 @@ object FaviconLoader {
     private val inflight = ConcurrentHashMap<String, Future<Bitmap?>>()
     /** cacheKey → time of last failure; entries expire after [FAILED_TTL_MS]. */
     private val failures = ConcurrentHashMap<String, Long>()
+    /**
+     * cacheKey → time the site answered without a usable icon. Kept across
+     * refreshes for [NO_ICON_TTL_MS], so a foreground does not ask an
+     * icon-less site again. A pull to refresh forgets it.
+     */
+    private val noIcon = ConcurrentHashMap<String, Long>()
     private val resolved = ConcurrentHashMap<String, String>()
     @Volatile private var indexLoaded = false
 
@@ -107,16 +127,23 @@ object FaviconLoader {
             System.currentTimeMillis() - it < FAILED_TTL_MS -> return null
             else -> failures.remove(key)
         } }
+        noIcon[key]?.let { when {
+            System.currentTimeMillis() - it < NO_ICON_TTL_MS -> return null
+            else -> noIcon.remove(key)
+        } }
         val future = inflight[key] ?: synchronized(this) {
             inflight.getOrPut(key) {
                 executor.submit<Bitmap?> {
                     try {
-                        val fetched = load(pageURL, directURL, dataURL, key)
+                        val attempt = LoadAttempt()
+                        val fetched = load(pageURL, directURL, dataURL, key, attempt)
                         if (fetched != null) {
                             memoryCache.put(key, fetched)
                             failures.remove(key)
-                        } else {
+                        } else if (attempt.interrupted) {
                             failures[key] = System.currentTimeMillis()
+                        } else {
+                            noIcon[key] = System.currentTimeMillis()
                         }
                         fetched
                     } finally {
@@ -128,13 +155,18 @@ object FaviconLoader {
         return runCatching { future.get() }.getOrNull()
     }
 
-    /** Prefetch a bounded 6-wide window over every synced tab that needs an icon. */
-    fun prefetch(snapshot: ZenSpaces.ZenSnapshot) {
+    /**
+     * Prefetch a bounded 6-wide window over every synced tab that needs an icon.
+     * A lookup the network cut short is tried again; a site that answered
+     * without an icon is not, until [NO_ICON_TTL_MS] has passed or a pull to
+     * refresh forgets it.
+     */
+    fun prefetch(snapshot: ZenSpaces.ZenSnapshot): Job? {
         val requests = FaviconResolver.requests(snapshot)
-        if (requests.isEmpty()) return
+        if (requests.isEmpty()) return null
         failures.clear()
         pruneIndex(requests)
-        prefetchScope.launch {
+        return prefetchScope.launch {
             val next = java.util.concurrent.atomic.AtomicInteger(0)
             coroutineScope {
                 repeat(minOf(MAX_CONCURRENT, requests.size)) {
@@ -151,7 +183,16 @@ object FaviconLoader {
         }
     }
 
-    private fun load(pageURL: String, directURL: String?, dataURL: String?, cacheKey: String): Bitmap? {
+    /** What one load ran into. Its requests run one after another, on one thread. */
+    private class LoadAttempt {
+        /**
+         * A request got no full answer: offline, timed out, host not found, or
+         * the connection dropped. Such a miss is tried again soon.
+         */
+        var interrupted = false
+    }
+
+    private fun load(pageURL: String, directURL: String?, dataURL: String?, cacheKey: String, attempt: LoadAttempt): Bitmap? {
         // A synced data: icon is a real image. Raster payloads (PNG/ICO) decode
         // in memory: instant, offline. An SVG payload is kept as a last resort
         // below, because a live network image is usually crisper.
@@ -159,7 +200,7 @@ object FaviconLoader {
         if (dataURL != null && svgData == null) {
             decodeDataURL(dataURL, cacheKey)?.let { return it }
         }
-        FaviconResolver.url(pageURL, directURL)?.let { direct -> fetchCandidate(direct)?.let { return it } }
+        FaviconResolver.url(pageURL, directURL)?.let { direct -> fetchCandidate(direct, attempt)?.let { return it } }
         val page = FaviconDiscovery.documentURL(pageURL)
         // The persisted index is keyed by site, so the next launch skips the HTML
         // fetch for every tab on that site.
@@ -167,17 +208,17 @@ object FaviconLoader {
         if (page != null && !FaviconDiscovery.isLoopback(page)) {
             remembered(siteKey)?.let { known ->
                 // SVG-aware: a remembered .svg URL is rasterized (from its cache).
-                fetchCandidate(known)?.let { return it }
+                fetchCandidate(known, attempt)?.let { return it }
             }
             val candidates = if (FaviconDiscovery.hasKnownIcon(page)) {
                 // Signed-in pages hide the real icon. One small file, no HTML.
                 FaviconDiscovery.candidates(null, null, page)
             } else {
-                val document = fetchDocument(page)
+                val document = fetchDocument(page, attempt)
                 FaviconDiscovery.candidates(document?.html, document?.finalURL, page)
             }
             for (candidate in candidates.take(MAX_CANDIDATES)) {
-                val image = fetchCandidate(candidate) ?: continue
+                val image = fetchCandidate(candidate, attempt) ?: continue
                 remember(siteKey, candidate)
                 return image
             }
@@ -192,7 +233,7 @@ object FaviconLoader {
         val host = page?.host?.lowercase().orEmpty()
         if (page != null && host.isNotEmpty() && !FaviconDiscovery.isLoopback(page) && !isPrivateHost(host)) {
             val service = "https://www.google.com/s2/favicons?domain=$host&sz=128"
-            fetch(service)?.let {
+            fetch(service, attempt)?.let {
                 remember(siteKey, service)
                 return it
             }
@@ -227,9 +268,9 @@ object FaviconLoader {
      * accepts raster bytes or SVG markup — the caller does not have to know
      * which it is, so a declared SVG served from a non-`.svg` URL still works.
      */
-    private fun fetchCandidate(urlString: String): Bitmap? {
+    private fun fetchCandidate(urlString: String, attempt: LoadAttempt): Bitmap? {
         diskCachedBitmap(urlString)?.let { return it }
-        val bytes = downloadBytes(urlString) ?: return null
+        val bytes = downloadBytes(urlString, attempt) ?: return null
         FaviconDecoder.image(bytes)?.let {
             storeDiskImage(urlString, bytes)
             return it
@@ -312,13 +353,13 @@ object FaviconLoader {
     }
 
     /** First 64KB only. Icon links are in `<head>`; synced tabs are not opened. */
-    private fun fetchDocument(page: java.net.URI): Document? {
+    private fun fetchDocument(page: java.net.URI, attempt: LoadAttempt): Document? {
         var current = page.toString()
         repeat(MAX_REDIRECTS + 1) {
             val uri = runCatching { java.net.URI(current) }.getOrNull() ?: return null
             val scheme = uri.scheme?.lowercase()
             if (scheme != "http" && scheme != "https") return null
-            val connection = runCatching { uri.toURL().openConnection() as HttpURLConnection }.getOrNull()
+            val connection = runCatching { openConnection(uri.toURL()) }.getOrNull()
                 ?: return null
             try {
                 connection.instanceFollowRedirects = false
@@ -350,7 +391,8 @@ object FaviconLoader {
                 val html = PageTitle.htmlString(bytes, connection.contentType)
                 val finalURL = runCatching { java.net.URI(current) }.getOrNull() ?: page
                 return Document(html, finalURL)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                if (e is IOException) attempt.interrupted = true
                 return null
             } finally {
                 connection.disconnect()
@@ -362,11 +404,11 @@ object FaviconLoader {
     private class Document(val html: String, val finalURL: java.net.URI)
 
     /** Raster-only fetch (direct URL, logo service). SVG candidates use [fetchCandidate]. */
-    private fun fetch(urlString: String): Bitmap? {
+    private fun fetch(urlString: String, attempt: LoadAttempt): Bitmap? {
         val url = runCatching { URL(urlString) }.getOrNull() ?: return null
         if (url.protocol != "https" && url.protocol != "http") return null
         diskCachedBitmap(urlString)?.let { return it }
-        val data = downloadBytes(urlString) ?: return null
+        val data = downloadBytes(urlString, attempt) ?: return null
         return FaviconDecoder.image(data)?.also { storeDiskImage(urlString, data) }
     }
 
@@ -400,28 +442,46 @@ object FaviconLoader {
             val file = File(dir, diskKey(urlString))
             file.writeBytes(bytes)
             file.setLastModified(System.currentTimeMillis())
-            trimDiskCache(dir)
+            synchronized(this) {
+                diskBytes = storeTotal(bytes.size.toLong(), diskBytes, dir, DISK_MAX_BYTES)
+            }
         }
     }
 
-    /** Keeps the icon cache under [DISK_MAX_BYTES], dropping the oldest files first. */
-    private fun trimDiskCache(dir: File) {
-        val files = dir.listFiles { f -> f.isFile && f.name != INDEX_FILE && !f.name.endsWith(".tmp") } ?: return
+    /** Bytes in the icon cache as last counted, plus every write since; null until this process counts them. */
+    private var diskBytes: Long? = null
+
+    /**
+     * The cache's size after a write of [written] bytes. The directory is
+     * listed (and trimmed) only for the first write of the process and when
+     * the running total passes [maxBytes]; other writes only add up. The total
+     * never undercounts (an overwrite or an expired file counts until the next
+     * listing), so the cap still holds.
+     */
+    internal fun storeTotal(written: Long, counted: Long?, dir: File, maxBytes: Long): Long {
+        if (counted != null && counted + written <= maxBytes) return counted + written
+        return trimDiskCache(dir, maxBytes)
+    }
+
+    /** Keeps the icon cache under [maxBytes], dropping the oldest files first. Returns the bytes left. */
+    internal fun trimDiskCache(dir: File, maxBytes: Long): Long {
+        val files = dir.listFiles { f -> f.isFile && f.name != INDEX_FILE && !f.name.endsWith(".tmp") } ?: return 0
         var total = files.sumOf { it.length() }
-        if (total <= DISK_MAX_BYTES) return
+        if (total <= maxBytes) return total
         for (f in files.sortedBy { it.lastModified() }) {
-            if (total <= DISK_MAX_BYTES) break
+            if (total <= maxBytes) break
             val len = f.length()
             if (runCatching { f.delete() }.getOrDefault(false)) total -= len
         }
+        return total
     }
 
     /** Capped GET (512 KB) with redirects. Shared by raster decode and SVG. */
-    private fun downloadBytes(urlString: String): ByteArray? {
+    private fun downloadBytes(urlString: String, attempt: LoadAttempt): ByteArray? {
         val url = runCatching { URL(urlString) }.getOrNull() ?: return null
         if (url.protocol != "https" && url.protocol != "http") return null
         return try {
-            val connection = url.openConnection() as HttpURLConnection
+            val connection = openConnection(url)
             connection.connectTimeout = TIMEOUT_MS
             connection.readTimeout = TIMEOUT_MS
             connection.instanceFollowRedirects = true
@@ -445,6 +505,7 @@ object FaviconLoader {
                 connection.disconnect()
             }
         } catch (_: IOException) {
+            attempt.interrupted = true
             null
         } catch (_: Exception) {
             null

@@ -1,8 +1,10 @@
 package de.kjell.zencompanion.favicon
 
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import java.io.ByteArrayInputStream
+import kotlin.math.ceil
 
 /**
  * Port of `FaviconDecoder` (Shared/ZenTheme.swift): picks the largest frame
@@ -13,24 +15,47 @@ import java.io.ByteArrayInputStream
  * pixel decoding touches Android graphics.
  */
 object FaviconDecoder {
+    /** The largest icon on screen: the share sheet's, at 72 dp. */
+    private const val LARGEST_ICON_DP = 72
+
+    /**
+     * [LARGEST_ICON_DP] in this screen's pixels. A bigger file (a 512 px touch
+     * icon) is decoded at a power-of-two fraction that still covers it, so it
+     * costs a fraction of the memory and looks the same everywhere.
+     */
+    private val maxPixelSize: Int by lazy {
+        // xxxhdpi when the screen cannot be read (unit tests).
+        val density = runCatching { Resources.getSystem().displayMetrics.density }.getOrNull()
+            ?.takeIf { it > 0f } ?: 4f
+        ceil(LARGEST_ICON_DP * density).toInt()
+    }
 
     fun image(data: ByteArray): Bitmap? {
         if (!isPlausible(data)) return null
         if (isIco(data)) {
             // Decode just the largest frame's bytes when we can isolate them.
             extractLargestFrameBytes(data)?.let { frame ->
-                BitmapFactory.decodeByteArray(frame, 0, frame.size)?.let {
-                    it.density = Bitmap.DENSITY_NONE
-                    return it
-                }
+                decode(frame)?.let { return it }
             }
-            BitmapFactory.decodeByteArray(data, 0, data.size)?.let {
-                it.density = Bitmap.DENSITY_NONE
-                return it
-            }
-            return null
+            return decode(data)
         }
-        return BitmapFactory.decodeByteArray(data, 0, data.size)?.apply { density = Bitmap.DENSITY_NONE }
+        return decode(data)
+    }
+
+    private fun decode(data: ByteArray): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, maxPixelSize)
+        }
+        return BitmapFactory.decodeByteArray(data, 0, data.size, options)?.apply { density = Bitmap.DENSITY_NONE }
+    }
+
+    /** The largest power of two that keeps both sides at or above [target]. */
+    internal fun sampleSize(width: Int, height: Int, target: Int): Int {
+        var sample = 1
+        while (width / (sample * 2) >= target && height / (sample * 2) >= target) sample *= 2
+        return sample
     }
 
     /** Mirrors the Swift `guard data.count > 8` guard. */
