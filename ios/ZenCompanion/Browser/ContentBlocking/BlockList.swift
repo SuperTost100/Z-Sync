@@ -281,3 +281,185 @@ struct BlockList: Sendable {
         return "[" + rules.joined(separator: ",") + "]"
     }
 }
+
+/// The parsed lists from the last load, kept so a launch reads them back
+/// instead of parsing the list texts again. WebKit's compiled rules already
+/// protect the first page; the parsed lists are what the blocked count reads.
+///
+/// The file is lines of UTF-8 (no rule contains a line break), each set as its
+/// size and then its entries, followed by an FNV-1a hash of all of it. It is
+/// only used when its format and key match exactly; the key names every input
+/// of the parse, so anything else means the lists are parsed from their texts.
+enum ParsedListsCache {
+    /// Raise when the layout or what the parser produces changes.
+    static let format = 1
+    private static let magic = "zsync-parsed-lists"
+
+    /// Everything a load's result depends on: this build of the app (its
+    /// parser) and the size and modification time of each list file, bundled
+    /// or downloaded. A list update writes a new file, so it changes the key.
+    static func key(appVersion: String, files: [(name: String, url: URL?)]) -> String {
+        var key = "app \(appVersion)"
+        for (name, url) in files {
+            key += " \(name)="
+            if let url,
+               let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let size = attributes[.size] as? NSNumber,
+               let modified = attributes[.modificationDate] as? Date {
+                key += "\(size.int64Value):\(modified.timeIntervalSince1970)"
+            } else {
+                key += "-"
+            }
+        }
+        return key
+    }
+
+    /// The cached lists for `key`, or nil when the file is missing, stale or damaged.
+    static func read(_ file: URL, key: String) -> [String: BlockList]? {
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        return decode(data, key: key)
+    }
+
+    /// Written to a temporary file and renamed over the cache, so a reader
+    /// never sees half a file.
+    @discardableResult
+    static func write(_ file: URL, key: String, lists: [String: BlockList]) -> Bool {
+        guard let data = encode(key: key, lists: lists) else { return false }
+        do {
+            try FileManager.default.createDirectory(
+                at: file.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            try data.write(to: file, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Nil when a value holds a line break, which would shift every line after it.
+    static func encode(key: String, lists: [String: BlockList]) -> Data? {
+        var lines: [String] = ["\(magic) \(format)", key, String(lists.count)]
+        func strings<S: Collection>(_ values: S) where S.Element == String {
+            lines.append(String(values.count))
+            lines.append(contentsOf: values)
+        }
+        for (id, list) in lists.sorted(by: { $0.key < $1.key }) {
+            lines.append(id)
+            if let version = list.version {
+                lines.append("1")
+                lines.append(version)
+            } else {
+                lines.append("0")
+            }
+            strings(list.anywhere)
+            strings(list.thirdParty)
+            strings(list.allowedEverywhere)
+            strings(list.allowedFirstParty)
+            lines.append(String(list.allowedOn.count))
+            for (domain, sites) in list.allowedOn {
+                lines.append(domain)
+                strings(sites)
+            }
+            strings(list.allowedPages)
+        }
+        guard !lines.contains(where: { $0.utf8.contains(UInt8(ascii: "\n")) }) else { return nil }
+        var data = Data((lines.joined(separator: "\n") + "\n").utf8)
+        var hash = checksum(data[...]).bigEndian
+        withUnsafeBytes(of: &hash) { data.append(contentsOf: $0) }
+        return data
+    }
+
+    /// Nil for anything but a whole file of this format and `key`: a damaged
+    /// file is a miss, never a crash.
+    static func decode(_ data: Data, key: String) -> [String: BlockList]? {
+        let bytes = [UInt8](data)
+        guard bytes.count >= 8 else { return nil }
+        let end = bytes.count - 8
+        let stored = bytes[end...].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+        guard checksum(bytes[..<end]) == stored else { return nil }
+        var reader = Lines(bytes: bytes, end: end)
+        guard reader.next() == "\(magic) \(format)", reader.next() == key, let count = reader.count() else { return nil }
+
+        var lists: [String: BlockList] = [:]
+        for _ in 0..<count {
+            // Read in the order `encode` wrote them.
+            guard let id = reader.next(), let flag = reader.next() else { return nil }
+            let version: String?
+            switch flag {
+            case "0": version = nil
+            case "1":
+                guard let value = reader.next() else { return nil }
+                version = value
+            default: return nil
+            }
+            guard let anywhere = reader.strings(),
+                  let thirdParty = reader.strings(),
+                  let allowedEverywhere = reader.strings(),
+                  let allowedFirstParty = reader.strings(),
+                  let domains = reader.count() else { return nil }
+            var allowedOn: [String: Set<String>] = [:]
+            for _ in 0..<domains {
+                guard let domain = reader.next(), let sites = reader.strings() else { return nil }
+                allowedOn[domain] = sites
+            }
+            guard let allowedPages = reader.strings() else { return nil }
+            lists[id] = BlockList(
+                anywhere: anywhere,
+                thirdParty: thirdParty,
+                allowedEverywhere: allowedEverywhere,
+                allowedFirstParty: allowedFirstParty,
+                allowedOn: allowedOn,
+                allowedPages: allowedPages,
+                version: version
+            )
+        }
+        // Anything left over means the counts and the lines disagree.
+        guard reader.atEnd else { return nil }
+        return lists
+    }
+
+    /// FNV-1a, 64 bits: any changed byte changes it.
+    static func checksum<C: Collection>(_ bytes: C) -> UInt64 where C.Element == UInt8 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in bytes {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x0000_0100_0000_01b3
+        }
+        return hash
+    }
+
+    /// Reads the body line by line; every read past its end is nil.
+    private struct Lines {
+        let bytes: [UInt8]
+        let end: Int
+        var position = 0
+
+        var atEnd: Bool { position == end }
+
+        mutating func next() -> String? {
+            var stop = position
+            while stop < end, bytes[stop] != UInt8(ascii: "\n") { stop += 1 }
+            guard stop < end else { return nil }
+            let value = String(decoding: bytes[position..<stop], as: UTF8.self)
+            position = stop + 1
+            return value
+        }
+
+        /// A size; each entry takes at least one byte, so a damaged one can't
+        /// ask for more than the file holds.
+        mutating func count() -> Int? {
+            guard let line = next(), let count = Int(line), count >= 0, count <= end - position else { return nil }
+            return count
+        }
+
+        mutating func strings() -> Set<String>? {
+            guard let count = count() else { return nil }
+            var result = Set<String>(minimumCapacity: count)
+            for _ in 0..<count {
+                guard let value = next() else { return nil }
+                result.insert(value)
+            }
+            return result
+        }
+    }
+}

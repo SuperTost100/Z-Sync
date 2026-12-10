@@ -503,15 +503,39 @@ final class ContentBlocker {
         var cosmeticFilters: CosmeticFilters?
         var compiledCosmetic: WKContentRuleList?
         var compileFailed = false
+        // Taken before any list is read: a file replaced during the read leaves
+        // a key that no longer matches, so that cache is never used.
+        let cacheKey = await Task.detached(priority: .utility) { Self.parsedListsKey() }.value
+        // The texts are needed for the element rules only while their compiled
+        // list is missing or came from other files. Otherwise the parsed lists
+        // from last time are all a launch needs: WebKit looks up the compiled
+        // request rules by version, and the blocked count reads the lists.
+        var cached: [String: BlockList]?
+        if cosmeticRuleList != nil, preferences.string(Keys.compiledCosmeticSource, scope: .standard) == cacheKey {
+            cached = await Task.detached(priority: .utility) {
+                ParsedListsCache.read(Self.parsedListsFile(), key: cacheKey)
+            }.value
+        }
+        var parsedLists: [String: BlockList] = [:]
+        var readAll = true
         for list in FilterList.all {
-            let read = await Task.detached(priority: .utility, operation: { Self.readList(list) }).value
-            guard let parsed = read.list else { continue }
-            // The element rules come from the ad list only.
-            if list.id == FilterList.easylist.id, let text = read.text {
-                cosmeticFilters = await Task.detached(priority: .utility) {
-                    CosmeticFilters.parse([text])
-                }.value
+            let parsed: BlockList
+            if let cached {
+                guard let hit = cached[list.id] else { continue }
+                parsed = hit
+            } else {
+                let read = await Task.detached(priority: .utility, operation: { Self.readList(list) }).value
+                if !read.complete { readAll = false }
+                guard let chosen = read.list else { continue }
+                parsed = chosen
+                // The element rules come from the ad list only.
+                if list.id == FilterList.easylist.id, let text = read.text {
+                    cosmeticFilters = await Task.detached(priority: .utility) {
+                        CosmeticFilters.parse([text])
+                    }.value
+                }
             }
+            parsedLists[list.id] = parsed
             // A list whose compile failed keeps the rules it had; the next
             // daily check compiles it again. Its parsed copy goes only with
             // its rules, so the blocked count matches what WebKit installed.
@@ -546,11 +570,20 @@ final class ContentBlocker {
         if let compiledCosmetic {
             cosmeticRuleList = compiledCosmetic
             preferences.setString(compiledCosmetic.identifier, Keys.compiledCosmetic, scope: .standard)
+            preferences.setString(cacheKey, Keys.compiledCosmeticSource, scope: .standard)
         } else if clearsCosmetic {
             cosmeticRuleList = nil
             preferences.remove(Keys.compiledCosmetic, scope: .standard)
+            preferences.remove(Keys.compiledCosmeticSource, scope: .standard)
         }
         needsCompile = compileFailed
+        // Written once the lists are in use. A load missing a list whose file
+        // is there but could not be read is not kept: the next launch reads it.
+        if cached == nil, readAll {
+            _ = await Task.detached(priority: .utility) { [parsedLists] in
+                ParsedListsCache.write(Self.parsedListsFile(), key: cacheKey, lists: parsedLists)
+            }.value
+        }
         // Old versions go only once the new ones are in use, so a failed
         // compile leaves the previous rules active and on disk.
         var keeping = Set(ruleLists.values.compactMap(\.identifier))
@@ -563,12 +596,37 @@ final class ContentBlocker {
     /// new as the bundled one, otherwise the copy in the app. A list with no
     /// bundled copy is simply absent until its first download arrives. The text
     /// comes back too, so the element rules of that same copy can be read.
-    private nonisolated static func readList(_ list: FilterList) -> (list: BlockList?, text: String?) {
+    /// `complete` is false when a file that is there could not be read, such
+    /// as a download while the phone is still locked after a restart.
+    private nonisolated static func readList(_ list: FilterList) -> (list: BlockList?, text: String?, complete: Bool) {
         let bundledText = list.assetName
             .flatMap { Bundle.main.url(forResource: $0, withExtension: "txt") }
             .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
-        let downloadedText = try? String(contentsOf: downloadedFile(list), encoding: .utf8)
-        return chosenList(bundled: bundledText, downloaded: downloadedText)
+        let file = downloadedFile(list)
+        let downloadedText = try? String(contentsOf: file, encoding: .utf8)
+        let complete = (list.assetName == nil || bundledText != nil)
+            && (downloadedText != nil || !FileManager.default.fileExists(atPath: file.path))
+        let chosen = chosenList(bundled: bundledText, downloaded: downloadedText)
+        return (chosen.list, chosen.text, complete)
+    }
+
+    /// What the parsed lists depend on: the app build and every list file.
+    private nonisolated static func parsedListsKey() -> String {
+        let info = Bundle.main.infoDictionary
+        let version = "\(info?["CFBundleShortVersionString"] as? String ?? "")-\(info?["CFBundleVersion"] as? String ?? "")"
+        // The executable changes with every build, also one whose version stayed.
+        var files: [(name: String, url: URL?)] = [(name: "app", url: Bundle.main.executableURL)]
+        for list in FilterList.all {
+            let bundled = list.assetName.flatMap { Bundle.main.url(forResource: $0, withExtension: "txt") }
+            files.append((name: "bundled-\(list.id)", url: bundled))
+            files.append((name: list.id, url: downloadedFile(list) as URL?))
+        }
+        return ParsedListsCache.key(appVersion: version, files: files)
+    }
+
+    private nonisolated static func parsedListsFile() -> URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        return caches.appendingPathComponent("content-blocking-parsed.cache")
     }
 
     /// The copy `FilterListUpdates.chooseList` picks, parsed, with its text: the
@@ -589,7 +647,10 @@ final class ContentBlocker {
     /// so a changed list compiles again.
     private static func ruleList(for list: FilterList, _ parsed: BlockList) async -> WKContentRuleList? {
         guard let store = WKContentRuleListStore.default() else { return nil }
-        let identifier = "zsync-\(list.id)-" + (parsed.version ?? filterListHash(parsed.contentRuleListJSON()))
+        // Hashing a list's rules is real work: kept off the main actor.
+        let identifier = await Task.detached(priority: .utility) {
+            "zsync-\(list.id)-" + (parsed.version ?? filterListHash(parsed.contentRuleListJSON()))
+        }.value
         if let existing = await store.lookUp(identifier) {
             return existing
         }
@@ -613,7 +674,7 @@ final class ContentBlocker {
         store: WKContentRuleListStore,
         retries: Int = 5
     ) async -> WKContentRuleList? {
-        let identifier = "zsync-cosmetic-" + filterListHash(json)
+        let identifier = await Task.detached(priority: .utility) { "zsync-cosmetic-" + filterListHash(json) }.value
         if let existing = await store.lookUp(identifier) { return existing }
         let (list, error) = await store.compileResult(identifier, json)
         if let list { return list }
@@ -797,6 +858,9 @@ final class ContentBlocker {
         static let cookieBannerMode = "content_blocking_cookie_banners_mode"
         static let cosmetic = "content_blocking_cosmetic"
         static let compiledCosmetic = "content_blocking_compiled_cosmetic"
+        /// The parsed-lists key of the files the compiled element rules came
+        /// from: while it matches, a launch reads none of the list texts.
+        static let compiledCosmeticSource = "content_blocking_compiled_cosmetic_source"
     }
 
     private func loadSettings() -> ContentBlockingSettings {
