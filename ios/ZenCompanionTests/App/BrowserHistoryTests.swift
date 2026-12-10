@@ -313,6 +313,45 @@ final class BrowserHistoryTests: XCTestCase {
         XCTAssertEqual(makeStore(file: file).visits, store.visits)
     }
 
+    // Temporary timing for the report, fails on purpose so CI prints it.
+    func testTimingForTheReport() throws {
+        let visits = (0..<5_000).map { i in
+            BrowserVisit(
+                url: "https://site\(i % 400).example.com/articles/\(i)/some-long-slug-for-page-\(i)?ref=feed&utm=x",
+                title: "Article number \(i) about Swift and SwiftUI, Site \(i % 400)",
+                lastVisited: date(TimeInterval(10_000 - i)),
+                visits: 1 + i % 7
+            )
+        }
+        func time(_ reps: Int, _ block: () -> Void) -> Double {
+            block()
+            let start = Date()
+            for _ in 0..<reps { block() }
+            return Date().timeIntervalSince(start) * 1000 / Double(reps)
+        }
+        let oldClean = time(2) { _ = cleanedTheOldWay(visits) }
+        let newClean = time(10) { _ = BrowserHistoryStore.cleanedHistory(visits) }
+        let file = makeFile()
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(visits)
+        try data.write(to: file)
+        let decode = time(10) { _ = try? JSONDecoder().decode([BrowserVisit].self, from: data) }
+        let load = time(5) { _ = makeStore(file: file) }
+        let save = time(10) {
+            let encoded = try? JSONEncoder().encode(visits)
+            try? encoded?.write(to: file, options: [.atomic])
+        }
+        let store = makeStore(file: file)
+        let typed = ["ar", "art", "arti", "artic", "swift s", "site3"]
+        let oldSuggest = time(3) { for q in typed { _ = suggestedTheOldWay(store.visits, for: q, excluding: nil, limit: 2) } } / 6
+        let firstNew = time(0) { _ = store.suggestions(for: "zz") }
+        let newSuggest = time(20) { for q in typed { _ = store.suggestions(for: q) } } / 6
+        XCTFail(String(
+            format: "TIMING clean old %.1f ms new %.1f ms | decode %.1f ms | store init now %.1f ms | save encode+write %.1f ms | suggest per key old %.2f ms new %.2f ms | first new %.1f ms",
+            oldClean, newClean, decode, load, save, oldSuggest, newSuggest, firstNew
+        ))
+    }
+
     /// History as older builds may have stored it: logins, jumps, repeats, pages that are not web pages.
     private func storedHistory(_ random: inout SeededRandom, count: Int) -> [BrowserVisit] {
         let hosts = ["example.com", "www.example.com", "github.com", "news.example", "café.example", "日本.example"]
