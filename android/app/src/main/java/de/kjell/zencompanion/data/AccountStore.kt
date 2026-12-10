@@ -2,6 +2,7 @@ package de.kjell.zencompanion.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Trace
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import de.kjell.zencompanion.sync.FxAClient
@@ -18,6 +19,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.security.KeyStore
+import kotlin.concurrent.thread
 
 /**
  * Port of `Shared/AccountStore.swift`. Secrets live exclusively in
@@ -101,6 +103,12 @@ object AccountStore {
     private var secureStoreResolved = false
 
     private val credsMutex = Mutex()
+
+    /**
+     * Held while [load] or [loadStrict] reads from disk. Always taken before
+     * the object's own lock, never while holding it.
+     */
+    private val coldLoadLock = Any()
 
     class AccountSnapshot(
         val email: String,
@@ -238,8 +246,42 @@ object AccountStore {
         }
     }
 
+    /**
+     * Starts the first [load] on a background thread as the app starts, so
+     * the Keystore and Tink set-up is done or under way by the time the first
+     * screen asks. A load that comes while it runs waits for its answer.
+     * Returns the thread, which tests wait for.
+     */
+    fun warmUp(context: Context): Thread =
+        thread(name = "AccountStore warm-up") {
+            Trace.beginSection("AccountStore warm-up")
+            try {
+                // A failure here is left to the caller's own load, which
+                // meets it again exactly as it did before the warm-up.
+                runCatching { load(context) }
+                    .onFailure { android.util.Log.w("AccountStore", "Warm-up failed", it) }
+            } finally {
+                Trace.endSection()
+            }
+        }
+
     fun load(context: Context): AccountSnapshot? {
         cachedSnapshot?.let { return it }
+        Trace.beginSection("AccountStore.load")
+        try {
+            // One read from disk at a time: a load that comes while another
+            // one is reading (the warm-up) takes its answer instead of racing
+            // it through the one-time legacy import.
+            synchronized(coldLoadLock) {
+                cachedSnapshot?.let { return it }
+                return loadFromDisk(context)
+            }
+        } finally {
+            Trace.endSection()
+        }
+    }
+
+    private fun loadFromDisk(context: Context): AccountSnapshot? {
         // A clear() that runs while this read is on disk wins: the read must
         // not cache (or return) the account that was just signed out.
         val started = synchronized(this) { generation }
@@ -274,6 +316,13 @@ object AccountStore {
      */
     internal fun loadStrict(context: Context): AccountSnapshot? {
         cachedSnapshot?.let { return it }
+        synchronized(coldLoadLock) {
+            cachedSnapshot?.let { return it }
+            return loadStrictFromDisk(context)
+        }
+    }
+
+    private fun loadStrictFromDisk(context: Context): AccountSnapshot? {
         val started = synchronized(this) { generation }
         val store = securePrefs(context) ?: return load(context)
         val raw = try {

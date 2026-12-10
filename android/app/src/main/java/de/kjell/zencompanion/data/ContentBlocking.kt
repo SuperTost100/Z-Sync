@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.os.Bundle
+import android.os.Trace
 import android.util.Log
 import de.kjell.zencompanion.BuildConfig
 import de.kjell.zencompanion.util.moveOver
@@ -333,12 +334,17 @@ object ContentBlocking {
 
     @Volatile
     private var consentScript: String? = null
+    private val consentScriptLock = Any()
 
     fun start(context: Context) {
         val app = context.applicationContext
         val store = ContentBlockingStore(app).also { store = it }
         _settings.value = store.load()
         _asked.value = store.asked
+        // Read now, beside the lists, so a page composed in the first frame
+        // finds the script in memory instead of reading 0.5 MB on the main
+        // thread.
+        scope.launch { consentScript(app) }
         scope.launch {
             var superseded = false
             try {
@@ -385,12 +391,24 @@ object ContentBlocking {
     fun cosmeticCSS(frameHost: String?, pageHost: String?, settings: ContentBlockingSettings): String =
         cosmeticCSS(cosmeticRules, frameHost, pageHost, settings)
 
-    /** The bundled autoconsent script, read once. */
+    /**
+     * The bundled autoconsent script, read once. A caller that comes while
+     * the read from [start] is under way waits for it instead of reading the
+     * file a second time.
+     */
     fun consentScript(context: Context): String? {
         consentScript?.let { return it }
-        return runCatching {
-            context.assets.open("$ASSET_DIR/autoconsent.js").bufferedReader().use { it.readText() }
-        }.getOrNull()?.also { consentScript = it }
+        synchronized(consentScriptLock) {
+            consentScript?.let { return it }
+            Trace.beginSection("ContentBlocking.consentScript")
+            try {
+                return runCatching {
+                    context.assets.open("$ASSET_DIR/autoconsent.js").bufferedReader().use { it.readText() }
+                }.getOrNull()?.also { consentScript = it }
+            } finally {
+                Trace.endSection()
+            }
+        }
     }
 
     /** An app left open for days still updates: checked each time it comes back. */

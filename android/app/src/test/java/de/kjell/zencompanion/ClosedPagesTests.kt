@@ -200,6 +200,48 @@ class ClosedPagesTests {
         assertTrue(ClosedPages.entries.value.isEmpty())
     }
 
+    /** A stored file with one page, closed [closedAt]. */
+    private fun storedFile(url: String, closedAt: Long): File = makeFile().apply {
+        writeText("""[{"id":"stored","url":"$url","title":"Stored","closedAt":$closedAt,"reason":"manual"}]""")
+    }
+
+    @Test
+    fun aPageClosedWhileTheFileIsReadStaysOnTop() {
+        val stored = storedFile("https://a.example/", closedAt = currentTime - 60_000)
+        start()
+        ClosedPages.record("https://b.example/", "B", ClosedPageReason.AUTOMATIC, at = currentTime)
+
+        ClosedPages.load(stored)
+
+        assertEquals(listOf("https://b.example/", "https://a.example/"), urls)
+    }
+
+    @Test
+    fun aRepeatedCloseDuringTheReadIsOneEntryAsItWouldBeAfter() {
+        val closedAt = currentTime - 60_000
+        val stored = storedFile("https://a.example/", closedAt)
+        start()
+        ClosedPages.record("https://a.example/", null, ClosedPageReason.MANUAL, at = closedAt + 1_000)
+
+        ClosedPages.load(stored)
+
+        // The same as reading the file first and closing after it.
+        assertEquals(listOf("stored"), ClosedPages.entries.value.map { it.id })
+        assertEquals(listOf("Stored"), titles)
+        assertEquals(listOf(closedAt + 1_000), ClosedPages.entries.value.map { it.closedAt })
+    }
+
+    @Test
+    fun removeAllWhileTheFileIsReadKeepsTheListEmpty() {
+        val stored = storedFile("https://a.example/", closedAt = currentTime - 60_000)
+        start()
+        ClosedPages.removeAll()
+
+        ClosedPages.load(stored)
+
+        assertTrue(ClosedPages.entries.value.isEmpty())
+    }
+
     @Test
     fun theReasonIsStoredAsItsName() {
         val file = start()

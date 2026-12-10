@@ -3,10 +3,19 @@ package de.kjell.zencompanion
 import de.kjell.zencompanion.data.SearchEssentialsStore
 import android.app.PictureInPictureParams
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.Trace
+import android.util.Log
 import android.util.Rational
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewOutcomeReceiver
+import androidx.webkit.WebViewStartUpConfig
+import androidx.webkit.WebViewStartUpResult
+import androidx.webkit.WebViewStartupException
+import java.util.concurrent.Executor
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
@@ -107,6 +116,8 @@ import de.kjell.zencompanion.ui.sheets.ZenSheet
 import de.kjell.zencompanion.ui.theme.ZenTheme
 import de.kjell.zencompanion.ui.theme.ZenLayout
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -144,6 +155,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Before anything else: Chromium loads while the first screen is built.
+        startUpWebViewInBackground(applicationContext)
         appViewModel = ViewModelProvider(this, AppViewModel.Factory(applicationContext))
             .get(AppViewModel::class.java)
         enableEdgeToEdge()
@@ -226,6 +239,48 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) builder.setAutoEnterEnabled(active)
         return builder.build()
     }
+}
+
+/**
+ * Loads the WebView on a background thread, so the first page of a launch
+ * (Search, the last page, a link from another app) does not wait on the main
+ * thread for all of Chromium to start. Only the parts that can run off the
+ * main thread run here, so a launch that shows only the spaces loses no frame
+ * to it; the WebView is loaded on the way out anyway, by the cookie flush when
+ * the app stops. The app sets no process-wide WebView option (data directory
+ * suffix, debugging) that would have to come first.
+ */
+private fun startUpWebViewInBackground(context: Context) {
+    val executor = Executor { task ->
+        Dispatchers.IO.asExecutor().execute {
+            Trace.beginSection("WebView start-up")
+            try {
+                task.run()
+            } catch (e: Exception) {
+                // A WebView that cannot start now (one being updated, say)
+                // fails again where a page first needs it, as it did before
+                // this warm-up; from here it must not take the app down.
+                Log.w("MainActivity", "WebView start-up in the background failed", e)
+            } finally {
+                Trace.endSection()
+            }
+        }
+    }
+    val config = WebViewStartUpConfig.Builder(executor)
+        .setShouldRunUiThreadStartUpTasks(false)
+        .build()
+    WebViewCompat.startUpWebView(
+        context,
+        config,
+        object : WebViewOutcomeReceiver<WebViewStartUpResult, WebViewStartupException> {
+            // Nothing waits for the answer: the first page creates its WebView as before.
+            override fun onResult(result: WebViewStartUpResult) = Unit
+
+            override fun onError(error: WebViewStartupException) {
+                Log.w("MainActivity", "WebView start-up in the background failed", error)
+            }
+        },
+    )
 }
 
 @Composable
