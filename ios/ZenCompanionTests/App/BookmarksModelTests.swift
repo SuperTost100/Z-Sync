@@ -585,6 +585,44 @@ final class BookmarksModelTests: XCTestCase {
         XCTAssertEqual(zen.fetches, 2, "on screen, a write refreshes at once")
     }
 
+    /// SwiftUI re-creates the view that owns the models and keeps only the
+    /// first one: a model reads its source only once a page draws it.
+    func testAModelReadsNothingUntilAPageUsesIt() async {
+        let zen = CountingZenBookmarks(tree: Self.zenTree)
+        let model = makeModel(source: .zen, zen: zen)
+        XCTAssertEqual(zen.cacheReads, 0, "creating the model reads nothing")
+
+        _ = model.rows
+        XCTAssertEqual(zen.cacheReads, 1, "the first draw reads the cached tree")
+        _ = model.showsEmptyState
+        XCTAssertEqual(zen.cacheReads, 1, "and only once")
+    }
+
+    /// A model nobody used has no observers either: a sign-out or a write
+    /// does not make it read anything.
+    func testAnUnusedModelDoesNotReactToChanges() async throws {
+        let zen = CountingZenBookmarks(tree: Self.zenTree)
+        let model = makeModel(source: .zen, zen: zen)
+
+        NotificationCenter.default.post(name: .zenCompanionSignedOut, object: nil)
+        NotificationCenter.default.post(name: .bookmarksDidChange, object: nil)
+        try await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertEqual(zen.cacheReads, 0)
+        XCTAssertEqual(zen.fetches, 0)
+        withExtendedLifetime(model) {}
+    }
+
+    /// The Custom file is read when the page first draws, so it shows what
+    /// the file holds then, not when the model was made.
+    func testALocalModelReadsTheFileWhenFirstDrawn() throws {
+        try store.addBookmark(url: "https://a.example", title: "A")
+        let model = makeModel()
+        try store.addBookmark(url: "https://b.example", title: "B")
+
+        XCTAssertEqual(model.rows.map(\.title), ["A", "B"])
+    }
+
     func testSigningOutClearsTheZenPage() async {
         let model = makeModel(source: .zen, zen: StubZenBookmarks(cached: Self.zenTree, result: .success(Self.zenTree)))
         await model.load()
@@ -778,12 +816,16 @@ private final class StubZenBookmarks: ZenCompanion.ZenBookmarksProviding {
 private final class CountingZenBookmarks: ZenCompanion.ZenBookmarksProviding {
     private let tree: [ZenCompanion.BookmarkNode]
     private(set) var fetches = 0
+    private(set) var cacheReads = 0
 
     init(tree: [ZenCompanion.BookmarkNode]) {
         self.tree = tree
     }
 
-    func cachedTree() -> [ZenCompanion.BookmarkNode]? { nil }
+    func cachedTree() -> [ZenCompanion.BookmarkNode]? {
+        cacheReads += 1
+        return nil
+    }
     func fetchTree() async throws -> [ZenCompanion.BookmarkNode] {
         fetches += 1
         return tree

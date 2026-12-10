@@ -55,6 +55,24 @@ struct BookmarkDestination: Equatable, Hashable {
     var zenParentID: String { folderId ?? "mobile" }
 }
 
+/// What a file looked like on disk, to tell whether a copy read from it earlier
+/// is still current. Both bookmark files are replaced atomically, so every
+/// write gives them a new file number even within one clock tick: a write from
+/// the Share Extension (another process) shows here.
+struct FileStamp: Equatable {
+    let modified: Date?
+    let size: UInt64?
+    let fileNumber: UInt64?
+
+    /// Nil when there is no file to stamp.
+    init?(_ url: URL) {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        modified = attributes[.modificationDate] as? Date
+        size = (attributes[.size] as? NSNumber)?.uint64Value
+        fileNumber = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
+    }
+}
+
 /// One entry of the local bookmarks: a page, or a folder that holds others.
 /// `parentId` nil means the top level. Order inside a folder is the order of
 /// the stored array, which is why the whole list is kept as one array.
@@ -78,12 +96,31 @@ struct BookmarkItem: Codable, Equatable, Identifiable {
 /// The file is read again before each mutation because the extension is a
 /// second process: whatever it wrote in the meantime must not be lost.
 ///
+/// Reads answer from the file as last read while its `FileStamp` is
+/// unchanged: the browser asks "is this page saved" on every page change, and
+/// reading and decoding the file each time stalled the main thread. Every
+/// write in this process drops that copy; a write from the extension changes
+/// the stamp.
+///
 /// Android port: `LocalBookmarks` in `data/LocalBookmarks.kt`.
 final class LocalBookmarksStore {
     static let shared = LocalBookmarksStore()
 
     private static let version = 1
     private let fileURL: URL
+
+    /// The file as last read, with its first bookmark per `BookmarkURL.key`.
+    private struct Snapshot {
+        let stamp: FileStamp?
+        let items: [BookmarkItem]
+        let bookmarksByKey: [String: BookmarkItem]
+    }
+
+    /// Guards `snapshot`. A read holds it from the stamp to storing the copy,
+    /// and a write drops the copy under it after the file is replaced, so a
+    /// read that overlaps a write never keeps the older contents.
+    private let snapshotLock = NSLock()
+    private var snapshot: Snapshot?
 
     init(fileURL: URL = AppGroup.container.appendingPathComponent("bookmarks.json")) {
         self.fileURL = fileURL
@@ -100,7 +137,7 @@ final class LocalBookmarksStore {
     /// anywhere in the tree. Nil when the address is not saved.
     func bookmark(forURL url: String) -> BookmarkItem? {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        return load().first { $0.kind == .bookmark && BookmarkURL.same($0.url, trimmed) }
+        return current().bookmarksByKey[BookmarkURL.key(trimmed)]
     }
 
     func isBookmarked(url: String) -> Bool {
@@ -273,12 +310,37 @@ final class LocalBookmarksStore {
 
     /// Everything the file holds, with unknown or broken entries skipped.
     private func load() -> [BookmarkItem] {
-        load(from: fileURL)
+        current().items
+    }
+
+    /// The file as last read, read again when its stamp changed. A file that
+    /// cannot be read right now (missing, or locked by data protection while
+    /// the phone is locked) is not kept, so the next read tries again.
+    private func current() -> Snapshot {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        let stamp = FileStamp(fileURL)
+        if let snapshot, let stamp, snapshot.stamp == stamp { return snapshot }
+        let data = try? Data(contentsOf: fileURL)
+        let items = data.map(Self.items(in:)) ?? []
+        var byKey: [String: BookmarkItem] = [:]
+        for item in items where item.kind == .bookmark {
+            guard let url = item.url else { continue }
+            let key = BookmarkURL.key(url)
+            if byKey[key] == nil { byKey[key] = item }
+        }
+        let fresh = Snapshot(stamp: stamp, items: items, bookmarksByKey: byKey)
+        snapshot = stamp != nil && data != nil ? fresh : nil
+        return fresh
     }
 
     private func load(from fileURL: URL) -> [BookmarkItem] {
-        guard let data = try? Data(contentsOf: fileURL),
-              let object = try? JSONSerialization.jsonObject(with: data),
+        guard let data = try? Data(contentsOf: fileURL) else { return [] }
+        return Self.items(in: data)
+    }
+
+    private static func items(in data: Data) -> [BookmarkItem] {
+        guard let object = try? JSONSerialization.jsonObject(with: data),
               let root = object as? [String: Any],
               let rawItems = root["items"] as? [[String: Any]]
         else { return [] }
@@ -302,6 +364,13 @@ final class LocalBookmarksStore {
     }
 
     private func save(_ items: [BookmarkItem], to fileURL: URL) throws {
+        // Dropped after the file is replaced (or the write failed), never
+        // before: a read in between would keep the old contents.
+        defer {
+            snapshotLock.lock()
+            snapshot = nil
+            snapshotLock.unlock()
+        }
         let file: [String: Any] = ["version": Self.version, "items": items.map(\.jsonObject)]
         let data = try JSONSerialization.data(withJSONObject: file, options: [.sortedKeys])
         try FileManager.default.createDirectory(

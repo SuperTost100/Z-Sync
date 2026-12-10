@@ -288,6 +288,177 @@ final class LocalBookmarksStoreTests: XCTestCase {
         XCTAssertFalse(store.isBookmarked(url: "https://b.example"))
     }
 
+    // MARK: - Lookups from memory
+
+    /// Addresses the matching treats as equal (a bare origin's slash) or not
+    /// (paths, fragments, case, queries).
+    private static let lookupQueries = [
+        "https://top.example/", "https://top.example", "https://top.example/#top", "https://TOP.example/",
+        "https://nested.example/a/b#frag", "https://nested.example/a/b", "https://nested.example/a/b/",
+        "https://case.example/Path", "https://case.example/path",
+        "https://path.example/dir/", "https://path.example/dir",
+        "https://query.example/?q=1", "https://query.example?q=1",
+        "https://twice.example/", "https://mobile.example", "https://mobile.example/",
+        "https://under-empty-id.example/", "https://dup-node.example/",
+        "https://not-saved.example/", "not a url/", "",
+    ]
+
+    /// The file's lookup gives what the walk over the whole list gave: the
+    /// first matching entry in the file's order, not in the tree's.
+    func testTheLocalLookupAnswersLikeTheListWalk() throws {
+        let file = makeFile()
+        try FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        func entry(_ id: String, _ kind: String, _ url: String? = nil, parent: String? = nil) -> [String: Any] {
+            var raw: [String: Any] = ["id": id, "kind": kind, "title": id, "dateAdded": 1]
+            raw["url"] = url
+            raw["parentId"] = parent
+            return raw
+        }
+        let entries: [[String: Any]] = [
+            entry("f-outer", "folder"),
+            entry("f-inner", "folder", parent: "f-outer"),
+            // Saved twice as the same address; the top-level one comes first in
+            // the file but second in the tree.
+            entry("twice-top", "bookmark", "https://twice.example/"),
+            entry("twice-in", "bookmark", "https://twice.example", parent: "f-outer"),
+            entry("top", "bookmark", "https://top.example/"),
+            entry("nested", "bookmark", "https://nested.example/a/b#frag", parent: "f-inner"),
+            entry("case", "bookmark", "https://case.example/Path", parent: "f-inner"),
+            entry("path", "bookmark", "https://path.example/dir/"),
+            entry("query", "bookmark", "https://query.example/?q=1"),
+            entry("mobile", "bookmark", "https://mobile.example", parent: "gone"),
+        ]
+        let data = try JSONSerialization.data(withJSONObject: ["version": 1, "items": entries])
+        try data.write(to: file)
+        let store = LocalBookmarksStore(fileURL: file)
+
+        var found = 0
+        for query in Self.lookupQueries + Self.lookupQueries.map({ "  \($0)\n" }) {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            // The lookup as it was: the first bookmark in the file whose address is the same.
+            let walked = entries.first { $0["kind"] as? String == "bookmark" && BookmarkURL.same($0["url"] as? String, trimmed) }
+            XCTAssertEqual(store.bookmark(forURL: query)?.id, walked?["id"] as? String, "lookup of '\(query)'")
+            if walked != nil { found += 1 }
+        }
+        XCTAssertEqual(found, 18, "the comparison must not pass on misses alone")
+        XCTAssertEqual(store.bookmark(forURL: "https://twice.example")?.id, "twice-top")
+        XCTAssertEqual(store.bookmark(forURL: "https://nested.example/a/b#frag")?.parentId, "f-inner")
+        XCTAssertNil(store.bookmark(forURL: "https://mobile.example")?.parentId, "a missing folder reads as the top level")
+    }
+
+    /// The Zen tree's index gives what the walk and `location(of:)` gave.
+    func testTheTreeIndexAnswersLikeTheTreeWalk() {
+        func bookmark(_ id: String, _ url: String) -> BookmarkNode {
+            BookmarkNode(id: id, kind: .bookmark, title: id, url: url)
+        }
+        func folder(_ id: String, root: Bool = false, _ children: [BookmarkNode]) -> BookmarkNode {
+            BookmarkNode(id: id, kind: .folder, title: id, children: children, isRoot: root)
+        }
+        let tree = [
+            folder("toolbar", root: true, [
+                bookmark("bm-top", "https://top.example/"),
+                folder("f-outer", [
+                    folder("f-inner", [
+                        bookmark("bm-nested", "https://nested.example/a/b#frag"),
+                        bookmark("bm-twice-1", "https://twice.example"),
+                    ]),
+                    bookmark("bm-case", "https://case.example/Path"),
+                ]),
+                bookmark("bm-path", "https://path.example/dir/"),
+                bookmark("bm-query", "https://query.example/?q=1"),
+                // An id that appears twice: `location(of:)` names the first one's parent.
+                folder("dup", []),
+            ]),
+            folder("mobile", root: true, [
+                bookmark("bm-mobile", "https://mobile.example"),
+                bookmark("bm-twice-2", "https://twice.example/"),
+                folder("", [bookmark("bm-under-empty", "https://under-empty-id.example/")]),
+                folder("f-dup-holder", [bookmark("dup", "https://dup-node.example/")]),
+            ]),
+        ]
+        // The lookup as it was: the first bookmark in tree order, then its parent.
+        func walk(_ nodes: [BookmarkNode], _ url: String) -> BookmarkNode? {
+            for node in nodes {
+                if node.kind == .bookmark, BookmarkURL.same(node.url, url) { return node }
+                if let found = walk(node.children, url) { return found }
+            }
+            return nil
+        }
+        let index = BookmarkTreeIndex(tree)
+
+        var found = 0
+        for query in Self.lookupQueries {
+            let walked = walk(tree, query)
+            let place = index.place(of: query)
+            XCTAssertEqual(place != nil, walked != nil, "lookup of '\(query)'")
+            if let walked {
+                XCTAssertEqual(place?.folderId, tree.location(of: walked.id)?.parent, "folder of '\(query)'")
+                found += 1
+            }
+        }
+        XCTAssertEqual(found, 11, "the comparison must not pass on misses alone")
+        XCTAssertEqual(index.place(of: "https://nested.example/a/b#frag")?.folderId, "f-inner")
+        XCTAssertEqual(index.place(of: "https://twice.example/")?.folderId, "f-inner")
+        XCTAssertEqual(index.place(of: "https://dup-node.example/")?.folderId, "toolbar")
+    }
+
+    /// Every write through the store shows in its next lookup.
+    func testEveryWriteShowsInTheNextLookup() throws {
+        let store = makeStore()
+        let url = "https://page.example/"
+        XCTAssertNil(store.bookmark(forURL: url))
+
+        let item = try store.addBookmark(url: url, title: "Page")
+        XCTAssertEqual(store.bookmark(forURL: url)?.id, item.id)
+
+        let folder = try store.addFolder(title: "Reading")
+        try store.move(id: item.id, toParent: folder.id)
+        XCTAssertEqual(store.bookmark(forURL: url)?.parentId, folder.id)
+
+        try store.rename(id: item.id, title: "Renamed")
+        XCTAssertEqual(store.bookmark(forURL: url)?.title, "Renamed")
+
+        try store.delete(id: folder.id)
+        XCTAssertNil(store.bookmark(forURL: url), "the folder took the page along")
+    }
+
+    /// The Share Extension is another process with its own store: what it
+    /// writes shows in the app's next lookup, through the file's stamp.
+    func testAWriteFromAnotherStoreShowsInTheNextLookup() throws {
+        let file = makeFile()
+        let app = LocalBookmarksStore(fileURL: file)
+        let extensionStore = LocalBookmarksStore(fileURL: file)
+        let url = "https://page.example/"
+        XCTAssertNil(app.bookmark(forURL: url))
+        try app.addBookmark(url: "https://other.example/", title: "Other")
+        XCTAssertNil(app.bookmark(forURL: url))
+
+        let saved = try extensionStore.addBookmark(url: url, title: "Page")
+        XCTAssertEqual(app.bookmark(forURL: url)?.id, saved.id)
+
+        try extensionStore.delete(id: saved.id)
+        XCTAssertNil(app.bookmark(forURL: url))
+    }
+
+    /// A file that cannot be read for a moment (data protection while the
+    /// phone is locked) is not remembered as empty.
+    func testAFileThatCannotBeReadIsNotRememberedAsEmpty() throws {
+        let file = makeFile()
+        let url = "https://page.example/"
+        try LocalBookmarksStore(fileURL: file).addBookmark(url: url, title: "Page")
+        let store = LocalBookmarksStore(fileURL: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path) }
+        XCTAssertNil(store.bookmark(forURL: url), "the file cannot be read")
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+
+        XCTAssertNotNil(store.bookmark(forURL: url), "readable again, same stamp: read again")
+    }
+
     // MARK: - Moving with an index
 
     func testMoveWithAnIndexPlacesTheEntryAmongItsNewSiblings() throws {

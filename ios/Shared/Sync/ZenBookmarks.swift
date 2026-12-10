@@ -1131,3 +1131,47 @@ enum BookmarkURL {
         return String(url.dropLast())
     }
 }
+
+/// Where one tree holds an address, without walking the tree per lookup: the
+/// first bookmark for each `BookmarkURL.key` in tree order, and the folder
+/// `location(of:)` names for it. Two addresses are `BookmarkURL.same` exactly
+/// when their keys are equal, so a lookup by key answers what a walk with
+/// `same` would. Built once per cached tree, not per page change.
+///
+/// Android port: `BookmarkTreeIndex` in `data/BookmarksSaving.kt`.
+struct BookmarkTreeIndex {
+    /// The folder holding the bookmark; nil at the tree's top level.
+    struct Place: Equatable {
+        let folderId: String?
+    }
+
+    private let places: [String: Place]
+
+    init(_ tree: [BookmarkNode]) {
+        // The parent `location(of:)` reports is the one of the first node
+        // with that id, which a duplicate id could put elsewhere.
+        var parents: [String: String?] = [:]
+        var places: [String: Place] = [:]
+        func walk(_ nodes: [BookmarkNode], parent: String?) {
+            for node in nodes {
+                if parents.index(forKey: node.id) == nil {
+                    parents.updateValue(parent, forKey: node.id)
+                }
+                if node.kind == .bookmark, let url = node.url {
+                    let key = BookmarkURL.key(url)
+                    if places[key] == nil {
+                        places[key] = Place(folderId: parents[node.id] ?? nil)
+                    }
+                }
+                walk(node.children, parent: node.id)
+            }
+        }
+        walk(tree, parent: nil)
+        self.places = places
+    }
+
+    /// Where the tree holds `url` (already trimmed), or nil.
+    func place(of url: String) -> Place? {
+        places[BookmarkURL.key(url)]
+    }
+}
