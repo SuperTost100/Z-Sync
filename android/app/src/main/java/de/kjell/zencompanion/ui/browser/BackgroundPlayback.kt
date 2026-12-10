@@ -8,9 +8,11 @@ import android.webkit.JavascriptInterface
 import android.view.View
 import android.webkit.WebView
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import de.kjell.zencompanion.ui.screens.Fullscreen
 
 /** The name the page's script knows the media bridge by. */
 internal const val MEDIA_BRIDGE_NAME = "ZSyncMedia"
@@ -147,6 +149,35 @@ internal val MEDIA_BACKGROUND_SCRIPT = """
         lastTitle = title;
         send(state.playing, state.video, title);
       }
+
+      // The video a fullscreen in this document shows: its size turns the
+      // screen and shapes the Picture in Picture window. An embedded player's
+      // own frame answers for it; the page around it holds no video.
+      function fullscreenVideo() {
+        var element = document.fullscreenElement;
+        if (!element || typeof HTMLVideoElement === 'undefined') return null;
+        if (element instanceof HTMLVideoElement) return element;
+        var videos = element.querySelectorAll('video');
+        for (var i = 0; i < videos.length; i++) {
+          if (!videos[i].paused && !videos[i].ended) return videos[i];
+        }
+        return videos.length ? videos[0] : null;
+      }
+      function reportFullscreenVideo(event) {
+        try {
+          var video = fullscreenVideo();
+          if (!video) return;
+          // Another player's metadata says nothing about the screen.
+          if (event.type !== 'fullscreenchange' && event.target !== video) return;
+          var bridge = window.$MEDIA_BRIDGE_NAME;
+          if (bridge) bridge.onFullscreenVideo(video.videoWidth || 0, video.videoHeight || 0);
+        } catch (e) {}
+      }
+      // A video's `resize` is its picture changing size; the window's own
+      // resize never reaches the document.
+      ['fullscreenchange', 'loadedmetadata', 'resize'].forEach(function (name) {
+        document.addEventListener(name, reportFullscreenVideo, true);
+      });
 
       // The reader's Pause: this document and every frame under it, which gets
       // the same message and passes it on to its own frames in turn.
@@ -393,6 +424,7 @@ internal object BackgroundPlayback {
     fun fullscreenStarted(view: WebView) {
         main.post {
             fullscreenOwner = view
+            PictureInPicture.videoSizeChanged(0, 0)
             updatePictureInPicture()
         }
     }
@@ -400,8 +432,23 @@ internal object BackgroundPlayback {
     /** The page's full screen ended. */
     fun fullscreenEnded(view: WebView) {
         main.post {
-            if (fullscreenOwner === view) fullscreenOwner = null
+            if (fullscreenOwner === view) {
+                fullscreenOwner = null
+                PictureInPicture.videoSizeChanged(0, 0)
+            }
             updatePictureInPicture()
+        }
+    }
+
+    /**
+     * The size of the video a page put on the whole screen, from its script.
+     * Only the page that is fullscreen gets to turn the screen.
+     */
+    fun fullscreenVideoSize(view: WebView, width: Int, height: Int) {
+        main.post {
+            if (fullscreenOwner !== view) return@post
+            PictureInPicture.videoSizeChanged(width, height)
+            Fullscreen.active?.videoSizeChanged(width, height)
         }
     }
 
@@ -496,20 +543,31 @@ internal class MediaBridge(
     @JavascriptInterface
     fun onMediaState(frameId: String, playing: Boolean, playingVideo: Boolean, title: String) =
         BackgroundPlayback.report(context, view, frameId, playing, playingVideo, title, isPrivate)
+
+    /** The video on the whole screen and its size, 0 while its metadata is still loading. */
+    @JavascriptInterface
+    fun onFullscreenVideo(width: Int, height: Int) =
+        BackgroundPlayback.fullscreenVideoSize(view, width, height)
 }
 
 /**
  * Whether a web video is on the whole screen, for Picture in Picture.
  *
  * A fullscreen video already sits on the window above the app, so the system's
- * PiP window shows exactly it; the activity only has to say that leaving the
- * app is allowed to put it there. Set from the browser's own fullscreen state,
+ * PiP window shows only it; the activity says that leaving the app is allowed
+ * to put it there, and in what shape. Set from the browser's own fullscreen state,
  * and only while some page actually plays video: a fullscreen photo or a
  * fullscreen game must not arm it.
  */
 internal object PictureInPicture {
     private var fullscreen by mutableStateOf(false)
     private var videoPlaying by mutableStateOf(false)
+
+    /** The fullscreen video's size, for the PiP window's shape; 0 while unknown. */
+    var videoWidth by mutableIntStateOf(0)
+        private set
+    var videoHeight by mutableIntStateOf(0)
+        private set
 
     /** A fullscreen page with a playing video: leaving the app may enter PiP. */
     val fullscreenVideoActive: Boolean get() = fullscreen && videoPlaying
@@ -522,6 +580,25 @@ internal object PictureInPicture {
     fun videoPlayingChanged(playing: Boolean) {
         videoPlaying = playing
     }
+
+    /** From [BackgroundPlayback]. Main thread. */
+    fun videoSizeChanged(width: Int, height: Int) {
+        videoWidth = width
+        videoHeight = height
+    }
+}
+
+/**
+ * The PiP window's shape for a video of [width]×[height], width to height.
+ * Android refuses anything wider than 2.39:1 or taller than 1:2.39 (the params
+ * throw), so a more extreme video is shown in the widest or tallest window
+ * allowed. An unknown size gets the usual 16:9.
+ */
+internal fun pictureInPictureAspect(width: Int, height: Int): Pair<Int, Int> = when {
+    width <= 0 || height <= 0 -> 16 to 9
+    width.toLong() * 100 > height.toLong() * 239 -> 239 to 100
+    height.toLong() * 100 > width.toLong() * 239 -> 100 to 239
+    else -> width to height
 }
 
 /**

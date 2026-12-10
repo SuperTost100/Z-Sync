@@ -472,8 +472,9 @@ internal class BrowserPageRequests(
 /**
  * A video on the whole display. It sits on the window, above Compose, and turns
  * with the phone even where the system's rotation lock holds the app upright.
- * The page and the preview card share it: both put the same WebView's
- * fullscreen view over everything.
+ * Once the page names its video's size, the screen turns to fit the video, as
+ * Chrome does. The page and the preview card share it: both put the same
+ * WebView's fullscreen view over everything.
  */
 internal class Fullscreen(
     private val activity: Activity,
@@ -482,7 +483,7 @@ internal class Fullscreen(
 ) {
     private val decor = activity.window.decorView as ViewGroup
     private val bars = WindowCompat.getInsetsController(activity.window, decor)
-    private val frame = FrameLayout(activity).apply {
+    private val frame = VideoFrame(activity).apply {
         setBackgroundColor(android.graphics.Color.BLACK)
         addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
     }
@@ -491,16 +492,130 @@ internal class Fullscreen(
         decor.addView(frame, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         bars.hide(WindowInsetsCompat.Type.systemBars())
+        // Until the page names a video: any way the phone is held. A fullscreen
+        // game or photo never names one and keeps this.
         activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        active = this
+    }
+
+    /** The page's fullscreen video and its size (0 while unknown). */
+    fun videoSizeChanged(width: Int, height: Int) {
+        frame.videoWidth = width
+        frame.videoHeight = height
+        frame.requestLayout()
+        activity.requestedOrientation = fullscreenVideoOrientation(width, height)
     }
 
     fun close() {
+        if (active === this) active = null
         decor.removeView(frame)
         frame.removeAllViews()
         bars.show(WindowInsetsCompat.Type.systemBars())
         // Back to the app's own rule: any orientation, as the system's
         // rotation lock allows.
         activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    companion object {
+        /** The video on the display now, if any. Main thread. */
+        var active: Fullscreen? = null
+            private set
+
+        /** The activity went in or out of Picture in Picture: the video's frame follows. */
+        fun pictureInPictureChanged() {
+            active?.frame?.requestLayout()
+        }
+    }
+}
+
+/**
+ * Holds the fullscreen video. In Picture in Picture the video's view keeps the
+ * size it had on the whole display and only its picture shrinks into the small
+ * window, cropped to the video. Pages see no resize: YouTube leaves fullscreen
+ * and pauses when its window suddenly becomes tiny, which never happens in
+ * Chrome's own Picture in Picture.
+ */
+private class VideoFrame(private val activity: Activity) : FrameLayout(activity) {
+    var videoWidth = 0
+    var videoHeight = 0
+
+    /** The size on the whole display, kept for Picture in Picture. */
+    private var fullWidth = 0
+    private var fullHeight = 0
+
+    private val pinned: Boolean get() = activity.isInPictureInPictureMode && fullWidth > 0 && fullHeight > 0
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (!pinned) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            fullWidth = measuredWidth
+            fullHeight = measuredHeight
+            return
+        }
+        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.getSize(heightMeasureSpec))
+        val width = MeasureSpec.makeMeasureSpec(fullWidth, MeasureSpec.EXACTLY)
+        val height = MeasureSpec.makeMeasureSpec(fullHeight, MeasureSpec.EXACTLY)
+        for (index in 0 until childCount) getChildAt(index).measure(width, height)
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        if (!pinned) {
+            super.onLayout(changed, left, top, right, bottom)
+            for (index in 0 until childCount) getChildAt(index).apply {
+                scaleX = 1f
+                scaleY = 1f
+                translationX = 0f
+                translationY = 0f
+            }
+            return
+        }
+        val video = fittedVideoRect(fullWidth, fullHeight, videoWidth, videoHeight)
+        val videoWidth = (video[2] - video[0]).coerceAtLeast(1)
+        val videoHeight = (video[3] - video[1]).coerceAtLeast(1)
+        val scale = minOf(width / videoWidth.toFloat(), height / videoHeight.toFloat())
+        for (index in 0 until childCount) getChildAt(index).apply {
+            layout(0, 0, fullWidth, fullHeight)
+            pivotX = 0f
+            pivotY = 0f
+            scaleX = scale
+            scaleY = scale
+            translationX = (this@VideoFrame.width - videoWidth * scale) / 2f - video[0] * scale
+            translationY = (this@VideoFrame.height - videoHeight * scale) / 2f - video[1] * scale
+        }
+    }
+}
+
+/**
+ * The orientation a fullscreen video asks for, as Chrome turns the screen for
+ * one: a wide video goes sideways, a tall one (a Short) stays upright, and the
+ * sensor still picks which side is up. A video whose size is not known yet is
+ * most likely wide. A square one turns freely with the phone.
+ */
+internal fun fullscreenVideoOrientation(width: Int, height: Int): Int = when {
+    width <= 0 || height <= 0 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    width > height -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    height > width -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+    else -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+}
+
+/**
+ * Where a [videoWidth]×[videoHeight] video sits when fitted, whole and centred,
+ * into a [width]×[height] screen, as a fullscreen page shows it: left, top,
+ * right, bottom. An unknown size takes the whole screen.
+ */
+internal fun fittedVideoRect(width: Int, height: Int, videoWidth: Int, videoHeight: Int): IntArray {
+    if (width <= 0 || height <= 0 || videoWidth <= 0 || videoHeight <= 0) {
+        return intArrayOf(0, 0, width.coerceAtLeast(0), height.coerceAtLeast(0))
+    }
+    // Compared in Long: a page names the size, and a huge one must not overflow.
+    return if (videoWidth.toLong() * height >= videoHeight.toLong() * width) {
+        val fitted = (videoHeight.toLong() * width / videoWidth).toInt()
+        val top = (height - fitted) / 2
+        intArrayOf(0, top, width, top + fitted)
+    } else {
+        val fitted = (videoWidth.toLong() * height / videoHeight).toInt()
+        val left = (width - fitted) / 2
+        intArrayOf(left, 0, left + fitted, height)
     }
 }
 

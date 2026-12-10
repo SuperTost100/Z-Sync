@@ -4,6 +4,8 @@ import de.kjell.zencompanion.data.SearchEssentialsStore
 import android.app.PictureInPictureParams
 import android.app.Activity
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
@@ -66,6 +68,7 @@ import de.kjell.zencompanion.ui.browser.BrowserPages
 import de.kjell.zencompanion.ui.browser.BackgroundPlayback
 import de.kjell.zencompanion.ui.browser.PeekOrigin
 import de.kjell.zencompanion.ui.browser.PictureInPicture
+import de.kjell.zencompanion.ui.browser.pictureInPictureAspect
 import de.kjell.zencompanion.ui.browser.ScrollHandover
 import de.kjell.zencompanion.ui.browser.SpacePeekOverlay
 import de.kjell.zencompanion.ui.browser.SpacePeekScrim
@@ -74,6 +77,8 @@ import de.kjell.zencompanion.ui.components.BookmarkSourceIcon
 import de.kjell.zencompanion.ui.components.DefaultBrowser
 import de.kjell.zencompanion.ui.components.openURLExternally
 import de.kjell.zencompanion.ui.screens.DrawerMotion
+import de.kjell.zencompanion.ui.screens.Fullscreen
+import de.kjell.zencompanion.ui.screens.fittedVideoRect
 import de.kjell.zencompanion.ui.screens.BookmarksPage
 import de.kjell.zencompanion.ui.screens.DrawerBackHandle
 import de.kjell.zencompanion.ui.screens.DrawerReturnStrip
@@ -147,6 +152,12 @@ class MainActivity : ComponentActivity() {
         appViewModel = ViewModelProvider(this, AppViewModel.Factory(applicationContext))
             .get(AppViewModel::class.java)
         enableEdgeToEdge()
+        // A fullscreen video that turned with the screen sits elsewhere now:
+        // the PiP window's starting point follows it.
+        window.decorView.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            val resized = right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop
+            if (resized && pictureInPictureReady && !isInPictureInPictureMode) setPictureInPictureReady(true)
+        }
         // A recreation keeps the pending link in the ViewModel instead of
         // opening the launch intent a second time. After the process ended the
         // ViewModel is gone and the saved state carries the link that was
@@ -199,7 +210,8 @@ class MainActivity : ComponentActivity() {
     /**
      * A fullscreen web video goes Picture in Picture when the reader leaves the
      * app, and nothing else does. The video already sits on the window above
-     * Compose, so the PiP window shows it as it is.
+     * Compose, so the PiP window shows it alone; [Fullscreen] shrinks it there
+     * without the page noticing.
      */
     override fun onResume() {
         super.onResume()
@@ -216,13 +228,35 @@ class MainActivity : ComponentActivity() {
         runCatching { enterPictureInPictureMode(pictureInPictureParams(active = true)) }
     }
 
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        Fullscreen.pictureInPictureChanged()
+        // Out of PiP without coming back to the front: the reader closed the
+        // window, and the video stops with it.
+        if (!isInPictureInPictureMode && !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            BackgroundPlayback.pauseAll()
+        }
+    }
+
     /** Tells the system, as a fullscreen video starts and ends, when leaving may enter PiP. */
     internal fun setPictureInPictureReady(ready: Boolean) {
+        pictureInPictureReady = ready
         runCatching { setPictureInPictureParams(pictureInPictureParams(ready)) }
     }
 
+    private var pictureInPictureReady = false
+
+    /** The video's shape, and where it sits now, so the window grows out of it. */
     private fun pictureInPictureParams(active: Boolean): PictureInPictureParams {
-        val builder = PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9))
+        val videoWidth = PictureInPicture.videoWidth
+        val videoHeight = PictureInPicture.videoHeight
+        val (aspectWidth, aspectHeight) = pictureInPictureAspect(videoWidth, videoHeight)
+        val builder = PictureInPictureParams.Builder().setAspectRatio(Rational(aspectWidth, aspectHeight))
+        val decor = window.decorView
+        if (active && videoWidth > 0 && videoHeight > 0 && decor.width > 0 && !isInPictureInPictureMode) {
+            val video = fittedVideoRect(decor.width, decor.height, videoWidth, videoHeight)
+            builder.setSourceRectHint(Rect(video[0], video[1], video[2], video[3]))
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) builder.setAutoEnterEnabled(active)
         return builder.build()
     }
@@ -346,7 +380,7 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
     // Android 12 and later: a fullscreen video over the page makes leaving the
     // app enter Picture in Picture. On older versions `onUserLeaveHint` asks.
     val pictureInPictureReady = PictureInPicture.fullscreenVideoActive
-    LaunchedEffect(pictureInPictureReady) {
+    LaunchedEffect(pictureInPictureReady, PictureInPicture.videoWidth, PictureInPicture.videoHeight) {
         (context as? MainActivity)?.setPictureInPictureReady(pictureInPictureReady)
     }
 
