@@ -1,6 +1,7 @@
 package de.kjell.zencompanion.data
 
 import android.content.Context
+import android.os.Trace
 import de.kjell.zencompanion.util.moveOver
 import java.io.File
 import java.util.UUID
@@ -110,24 +111,59 @@ object ClosedPages {
     private var pendingSave: Job? = null
     @Volatile private var hasPendingSave = false
     private val lock = Any()
+    /** Set by [removeAll], so a read still under way cannot bring the list back. */
+    private var removedAll = false
 
     private val _entries = MutableStateFlow<List<ClosedPage>>(emptyList())
     /** Newest first. */
     val entries: StateFlow<List<ClosedPage>> = _entries.asStateFlow()
 
-    fun start(context: Context) = start(File(context.filesDir, FILE))
+    /** Reads the list off the main thread: the app's start does not wait for the file. */
+    fun start(context: Context) {
+        val stored = File(context.filesDir, FILE)
+        begin(stored)
+        scope.launch {
+            Trace.beginSection("ClosedPages.load")
+            try {
+                load(stored)
+            } finally {
+                Trace.endSection()
+            }
+        }
+    }
 
-    /** Loads the list from [stored], pruned as it is read. */
+    /** Loads the list from [stored] at once, pruned as it is read. */
     internal fun start(stored: File) {
+        begin(stored)
+        load(stored)
+    }
+
+    private fun begin(stored: File) {
         pendingSave?.cancel()
         pendingSave = null
         hasPendingSave = false
         file = stored
+        synchronized(lock) {
+            removedAll = false
+            _entries.value = emptyList()
+        }
+    }
+
+    /**
+     * Reads [stored] into the list. Pages closed while it was reading go on
+     * top as if the file had been read first, and a [removeAll] meanwhile
+     * keeps the list empty.
+     */
+    internal fun load(stored: File) {
         val saved = runCatching { decode(stored.readText()) }.getOrDefault(emptyList())
         synchronized(lock) {
+            if (removedAll) return
             val loaded = prunedClosedPages(cleanedClosedPages(saved), System.currentTimeMillis())
-            _entries.value = loaded
-            // Nothing waits to be saved here: the loaded list is what goes.
+            // The pages closed meanwhile go in oldest first, through the
+            // same step [record] takes, so two closes of one page still meet.
+            _entries.value = _entries.value.asReversed().fold(loaded) { list, page -> withClosedPage(list, page) }
+            // A page closed meanwhile has its own save waiting; this one only
+            // writes back what pruning took out of the file.
             if (loaded != saved) write()
         }
     }
@@ -174,7 +210,10 @@ object ClosedPages {
     }
 
     fun removeAll() {
-        synchronized(lock) { _entries.value = emptyList() }
+        synchronized(lock) {
+            removedAll = true
+            _entries.value = emptyList()
+        }
         pendingSave?.cancel()
         pendingSave = null
         hasPendingSave = false
