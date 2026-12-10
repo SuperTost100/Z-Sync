@@ -21,6 +21,7 @@ enum HTTPFixtures {
         "http-get-pagination-page1",
         "http-get-pagination-page2",
         "http-get-stuck-offset",
+        "http-info-collections",
         "http-keys-missing",
         "http-keys-present-default",
         "http-keys-present-per-collection",

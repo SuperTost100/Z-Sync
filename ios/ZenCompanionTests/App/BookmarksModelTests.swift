@@ -585,6 +585,21 @@ final class BookmarksModelTests: XCTestCase {
         XCTAssertEqual(zen.fetches, 2, "on screen, a write refreshes at once")
     }
 
+    /// The page coming on screen asks only whether the tree changed; a write
+    /// while it is on screen and pull to refresh read the whole collection.
+    func testAppearingChecksForChangesWhileWritesAndPullReadEverything() async {
+        let zen = CountingZenBookmarks(tree: Self.zenTree)
+        let model = makeModel(source: .zen, zen: zen)
+
+        await model.setActive(true)
+        XCTAssertEqual(zen.checkedFetches, 1)
+
+        await model.bookmarksChanged()
+        await model.refresh()
+        XCTAssertEqual(zen.checkedFetches, 1)
+        XCTAssertEqual(zen.fetches, 3)
+    }
+
     func testSigningOutClearsTheZenPage() async {
         let model = makeModel(source: .zen, zen: StubZenBookmarks(cached: Self.zenTree, result: .success(Self.zenTree)))
         await model.load()
@@ -778,6 +793,14 @@ private final class StubZenBookmarks: ZenCompanion.ZenBookmarksProviding {
 private final class CountingZenBookmarks: ZenCompanion.ZenBookmarksProviding {
     private let tree: [ZenCompanion.BookmarkNode]
     private(set) var fetches = 0
+    /// Reads that first ask whether the tree changed; each also counts as a
+    /// fetch, since the fake answers both the same way.
+    private(set) var checkedFetches = 0
+
+    func fetchTreeIfChanged() async throws -> [ZenCompanion.BookmarkNode] {
+        checkedFetches += 1
+        return try await fetchTree()
+    }
 
     init(tree: [ZenCompanion.BookmarkNode]) {
         self.tree = tree

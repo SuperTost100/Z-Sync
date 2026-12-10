@@ -27,6 +27,26 @@ struct SyncWriteRecord {
     let cleartext: [String: Any]
 }
 
+/// What `GET /info/collections` reported on one storage node: each
+/// collection's last-modified time. It is only ever compared with another
+/// answer to the same request, so both sides come from the same parser.
+struct SyncCollectionTimes: Equatable {
+    /// The token server's `api_endpoint`: one Sync user on one storage node.
+    let endpoint: String
+    let modified: [String: Double]
+
+    /// The times of `collections` alone, or nil when one of them is missing:
+    /// a collection the answer does not list is never taken as unchanged.
+    func only(_ collections: [String]) -> SyncCollectionTimes? {
+        var picked: [String: Double] = [:]
+        for name in collections {
+            guard let time = modified[name] else { return nil }
+            picked[name] = time
+        }
+        return SyncCollectionTimes(endpoint: endpoint, modified: picked)
+    }
+}
+
 private extension SyncError {
     var isConflict: Bool {
         if case .conflict = self { return true }
@@ -126,8 +146,24 @@ actor SyncClient {
         collectionKeys[collection] ?? defaultKeys
     }
 
+    /// The key bundles this client decrypts with, so a later refresh can
+    /// reuse them (`AccountStore.StorageRead`).
+    var keyBundles: (defaultKeys: SyncCrypto.KeyBundle, collectionKeys: [String: SyncCrypto.KeyBundle]) {
+        (defaultKeys, collectionKeys)
+    }
+
+    /// True once a record failed to decrypt with this client's keys.
+    private(set) var hadDecryptFailure = false
+
     func infoCollections() async throws -> [String: Double] {
-        let obj = try await requestJSON(method: "GET", path: "/info/collections")
+        try await Self.infoCollections(creds: creds, transport: transport)
+    }
+
+    /// `GET /info/collections`: every collection that holds data, with its
+    /// last-modified time. It needs the credentials only, so a refresh can
+    /// ask before it fetches the collection keys.
+    static func infoCollections(creds: TokenServerCreds, transport: SyncHTTPTransport) async throws -> [String: Double] {
+        let obj = try await requestJSON(creds: creds, method: "GET", path: "/info/collections", allowMissing: true, transport: transport)
         var out: [String: Double] = [:]
         for (k, v) in obj {
             if let n = v as? Double { out[k] = n }
@@ -290,8 +326,17 @@ actor SyncClient {
 
     func decryptRecord(collection: String, record: [String: Any]) throws -> [String: Any] {
         guard let payload = record["payload"] as? String else { return [:] }
-        let data = try SyncCrypto.decryptBSO(payloadJSON: payload, keys: keys(for: collection))
+        let data = try decrypt(payload, collection: collection)
         return (try JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    }
+
+    private func decrypt(_ payload: String, collection: String) throws -> Data {
+        do {
+            return try SyncCrypto.decryptBSO(payloadJSON: payload, keys: keys(for: collection))
+        } catch {
+            hadDecryptFailure = true
+            throw error
+        }
     }
 
     /// A read that plans a write needs more than `decryptRecord` (SPEC §7.6
@@ -302,7 +347,7 @@ actor SyncClient {
     /// string, a number, `null`) all throw and abort the write.
     func decryptRecordObject(collection: String, record: [String: Any]) throws -> [String: Any] {
         guard let payload = record["payload"] as? String else { throw SyncError.incompleteRead }
-        let data = try SyncCrypto.decryptBSO(payloadJSON: payload, keys: keys(for: collection))
+        let data = try decrypt(payload, collection: collection)
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw SyncError.incompleteRead
         }
@@ -424,16 +469,6 @@ actor SyncClient {
         id.addingPercentEncoding(withAllowedCharacters: unreservedURLCharacters) ?? id
     }
 
-    private func requestJSON(
-        method: String,
-        path: String,
-        json: [String: Any]? = nil,
-        allowMissing: Bool = true
-    ) async throws -> [String: Any] {
-        let any = try await requestAny(method: method, path: path, json: json, allowMissing: allowMissing)
-        return any as? [String: Any] ?? [:]
-    }
-
     private static func requestJSON(
         creds: TokenServerCreds,
         method: String,
@@ -444,15 +479,6 @@ actor SyncClient {
     ) async throws -> [String: Any] {
         let any = try await requestAny(creds: creds, method: method, path: path, json: json, allowMissing: allowMissing, transport: transport)
         return any as? [String: Any] ?? [:]
-    }
-
-    private func requestAny(
-        method: String,
-        path: String,
-        json: [String: Any]? = nil,
-        allowMissing: Bool = true
-    ) async throws -> Any {
-        try await Self.requestAny(creds: creds, method: method, path: path, json: json, allowMissing: allowMissing, transport: transport)
     }
 
     private static func requestRaw(

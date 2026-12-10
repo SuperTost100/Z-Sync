@@ -7,15 +7,25 @@ import Observation
 protocol ZenBookmarksProviding {
     func cachedTree() -> [BookmarkNode]?
     func fetchTree() async throws -> [BookmarkNode]
+    /// The cached tree when the server shows nothing changed since it was
+    /// read, otherwise `fetchTree()`.
+    func fetchTreeIfChanged() async throws -> [BookmarkNode]
     func rename(id: String, title: String) async throws
     func delete(id: String) async throws
     func move(id: String, parentid: String, placement: BookmarkMovePlacement, from: String?) async throws
+}
+
+extension ZenBookmarksProviding {
+    func fetchTreeIfChanged() async throws -> [BookmarkNode] { try await fetchTree() }
 }
 
 /// The real Zen bookmarks: the cached tree first, then the sync service.
 struct LiveZenBookmarks: ZenBookmarksProviding {
     func cachedTree() -> [BookmarkNode]? { BookmarksSyncService.cachedTree() }
     func fetchTree() async throws -> [BookmarkNode] { try await BookmarksSyncService.fetchTree() }
+    func fetchTreeIfChanged() async throws -> [BookmarkNode] {
+        try await BookmarksSyncService.fetchTreeIfChanged()
+    }
     func rename(id: String, title: String) async throws {
         try await BookmarksSyncService.rename(id: id, title: title)
     }
@@ -235,8 +245,9 @@ final class BookmarksModel {
     // MARK: - Loading
 
     /// Reads the source: the Custom file straight away, Zen from the cached
-    /// tree first and then the network.
-    func load() async {
+    /// tree first and then the network. `onlyIfChanged` (the page coming on
+    /// screen) skips the Zen download when the server shows no change.
+    func load(onlyIfChanged: Bool = false) async {
         switch source {
         case .local:
             loading = false
@@ -244,7 +255,7 @@ final class BookmarksModel {
             tree = store.tree()
         case .zen:
             if tree.isEmpty, let cached = zen.cachedTree() { tree = cached }
-            await refreshZen()
+            await refreshZen(onlyIfChanged: onlyIfChanged)
         }
     }
 
@@ -252,7 +263,7 @@ final class BookmarksModel {
         guard isActive != active else { return }
         isActive = active
         guard active else { return }
-        await load()
+        await load(onlyIfChanged: true)
     }
 
     /// A write happened somewhere in the app. The Custom file is cheap to read
@@ -283,13 +294,13 @@ final class BookmarksModel {
         }
     }
 
-    private func refreshZen() async {
+    private func refreshZen(onlyIfChanged: Bool = false) async {
         refreshGeneration += 1
         let generation = refreshGeneration
         loading = tree.isEmpty
         error = nil
         do {
-            let fresh = try await zen.fetchTree()
+            let fresh = try await onlyIfChanged ? zen.fetchTreeIfChanged() : zen.fetchTree()
             guard generation == refreshGeneration else { return }
             tree = fresh
             pendingReverts.removeAll()

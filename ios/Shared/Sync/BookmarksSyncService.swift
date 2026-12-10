@@ -138,6 +138,22 @@ enum BookmarksSyncService {
     /// read at, when its publisher knew it. Guarded by `cacheLock`.
     private static var cachedVersion: Double?
 
+    /// Collections a tree is built from: the records and their keys.
+    static let treeCollections = [collection, "crypto"]
+
+    /// What `GET /info/collections` reported before the cached tree was read,
+    /// with that tree, when `fetchTreeIfChanged` published it. Memory only,
+    /// guarded by `cacheLock`. Any other publication replaces it, and the
+    /// file must still hold `tree`, so a write from the share extension
+    /// counts too.
+    private struct CacheMark {
+        let generation: Int
+        let times: SyncCollectionTimes
+        let tree: [BookmarkNode]
+    }
+
+    private static var cacheMark: CacheMark?
+
     /// The tree from the last successful read or write, or nil when none is
     /// cached yet (or the cache is from a schema this build cannot migrate).
     static func cachedTree() -> [BookmarkNode]? {
@@ -240,7 +256,8 @@ enum BookmarksSyncService {
         _ tree: [BookmarkNode],
         generation: Int,
         readID: Int? = nil,
-        version: String? = nil
+        version: String? = nil,
+        readAt times: SyncCollectionTimes? = nil
     ) {
         beforePublishHook?()
         cacheLock.lock()
@@ -266,6 +283,7 @@ enum BookmarksSyncService {
         guard writeCacheFile(tree) else { return }
         cachedReadID = read
         cachedVersion = observed
+        cacheMark = times.map { CacheMark(generation: generation, times: $0, tree: tree) }
     }
 
     /// Issues the id for a read that starts now (higher than any earlier one).
@@ -314,6 +332,19 @@ enum BookmarksSyncService {
         // versions are its own, so a stale watermark must not reject them.
         cachedReadID = 0
         cachedVersion = nil
+        cacheMark = nil
+    }
+
+    /// The cached tree, only when it was read under exactly `times` during
+    /// this sign-in and the file still holds what that read published.
+    private static func cachedTree(readAt times: SyncCollectionTimes, generation: Int) -> [BookmarkNode]? {
+        guard let mark = cacheLock.withLock({ cacheMark }),
+              mark.generation == generation,
+              mark.times == times,
+              let file = readCacheFile(),
+              file == mark.tree
+        else { return nil }
+        return file
     }
 
     // MARK: - Reading
@@ -332,7 +363,32 @@ enum BookmarksSyncService {
         }
     }
 
-    static func fetchTree(client: SyncClient, generation: Int) async throws -> [BookmarkNode] {
+    /// The page's refresh when it comes on screen. It asks
+    /// `GET /info/collections` first and returns the cached tree when
+    /// `bookmarks` and `crypto` still show the times it was read under (SPEC
+    /// §7 "Change check"). Anything else is `fetchTree()`: a failed or
+    /// incomplete answer, a changed time, a cache written since, another
+    /// sign-in or storage node.
+    static func fetchTreeIfChanged() async throws -> [BookmarkNode] {
+        if AccountStore.isDemo { return demoTree() }
+        let generation = AccountStore.currentGeneration
+        return try await AccountStore.withStorageRead(reusingKeys: false) { storage in
+            let times = storage.times?.only(treeCollections)
+            if let times, let cached = cachedTree(readAt: times, generation: generation) {
+                guard AccountStore.isCurrent(generation) else { throw BookmarksSyncError.sessionEnded }
+                return cached
+            }
+            return try await storage.read { client in
+                try await fetchTree(client: client, generation: generation, readAt: times)
+            }
+        }
+    }
+
+    static func fetchTree(
+        client: SyncClient,
+        generation: Int,
+        readAt times: SyncCollectionTimes? = nil
+    ) async throws -> [BookmarkNode] {
         // The id is taken before the network: an older read that finishes
         // later must not overwrite the cache a newer read already wrote.
         let readID = nextReadID()
@@ -345,7 +401,7 @@ enum BookmarksSyncService {
         guard AccountStore.isCurrent(generation) else { throw BookmarksSyncError.sessionEnded }
         let tree = ZenBookmarksTree.build(cleartexts)
         // The one publication path: no caller writes the tree again.
-        publish(tree, generation: generation, readID: readID, version: lastModified)
+        publish(tree, generation: generation, readID: readID, version: lastModified, readAt: times)
         return tree
     }
 

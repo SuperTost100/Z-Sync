@@ -1631,10 +1631,34 @@ enum SpacesSyncService {
         AppGroup.container.appendingPathComponent("spaces-cache.json")
     }
 
+    /// Collections a snapshot is built from: the records, the synced prefs
+    /// and the keys that decrypt both.
+    static let snapshotCollections = [collection, prefsCollection, "crypto"]
+
+    /// What `GET /info/collections` reported before the cached snapshot was
+    /// read, when `refreshIfChanged` wrote it. Memory only. Every other cache
+    /// write in this process clears it, and `fetchedAt` must match the file,
+    /// so a write from the share extension clears it too.
+    private struct CacheMark {
+        let generation: Int
+        let fetchedAt: Date
+        let times: SyncCollectionTimes
+    }
+
+    private static let cacheLock = NSLock()
+    private static var cacheMark: CacheMark?
+
     static func cache(_ snapshot: ZenSnapshot) {
+        cache(snapshot, mark: nil)
+    }
+
+    private static func cache(_ snapshot: ZenSnapshot, mark: CacheMark?) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        cacheMark = nil
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         var url = cacheURL
-        try? data.write(to: url, options: [.atomic, .completeFileProtection])
+        let written = (try? data.write(to: url, options: [.atomic, .completeFileProtection])) != nil
         // Device-local only (SPEC §8): keep tab data out of iCloud backups. Set
         // after the write: the attribute needs an existing file, and an atomic
         // write replaces the file and drops it.
@@ -1642,6 +1666,7 @@ enum SpacesSyncService {
         values.isExcludedFromBackup = true
         try? url.setResourceValues(values)
         AppGroup.defaults.set(snapshot.fetchedAt.timeIntervalSince1970, forKey: "spacesCacheTime")
+        if written { cacheMark = mark }
     }
 
     static func cachedSnapshot() -> ZenSnapshot? {
@@ -1651,9 +1676,22 @@ enum SpacesSyncService {
         return snapshot
     }
 
+    /// The cached snapshot, only when it was read under exactly `times`
+    /// during this sign-in and nothing wrote the cache since.
+    private static func cachedSnapshot(readAt times: SyncCollectionTimes, generation: Int) -> ZenSnapshot? {
+        guard let mark = cacheLock.withLock({ cacheMark }),
+              mark.generation == generation,
+              mark.times == times,
+              let cached = cachedSnapshot(),
+              cached.fetchedAt == mark.fetchedAt
+        else { return nil }
+        return cached
+    }
+
     /// Removes the cached preview data and its timestamp. Called on sign-out
     /// so tab titles/URLs never outlive the signed-in state.
     static func deleteCachedSnapshot() {
+        cacheLock.withLock { cacheMark = nil }
         try? FileManager.default.removeItem(at: cacheURL)
         AppGroup.defaults.removeObject(forKey: "spacesCacheTime")
         AppGroup.defaults.removeObject(forKey: "lastSpaceId")
@@ -1668,6 +1706,37 @@ enum SpacesSyncService {
         guard AccountStore.isCurrent(started) else { throw SyncError.notSignedIn }
         cache(fresh)
         return fresh
+    }
+
+    /// The quiet foreground refresh. It asks `GET /info/collections` first
+    /// and returns the cached snapshot when `spaces`, `prefs` and `crypto`
+    /// all still show the times it was read under (SPEC §7 "Change check").
+    /// Anything else reads everything as `refresh()` does: a failed or
+    /// incomplete answer, a changed time, a cache written since, another
+    /// sign-in or storage node. Collection keys are reused while `crypto` is
+    /// unchanged and fetched again after any decrypt failure.
+    static func refreshIfChanged() async throws -> ZenSnapshot {
+        guard !AccountStore.isDemo else { return try await refresh() }
+        let started = AccountStore.currentGeneration
+        var fetched: (snapshot: ZenSnapshot, times: SyncCollectionTimes?)?
+        let snapshot = try await AccountStore.withStorageRead(reusingKeys: true) { storage -> ZenSnapshot in
+            let times = storage.times?.only(snapshotCollections)
+            if let times, let cached = cachedSnapshot(readAt: times, generation: started) {
+                return cached
+            }
+            let fresh = try await storage.read { try await loadSnapshot(client: $0) }
+            fetched = (fresh, times)
+            return fresh
+        }
+        // A sign-out during the fetch already deleted the cache; don't refill it.
+        guard AccountStore.isCurrent(started) else { throw SyncError.notSignedIn }
+        if let fetched {
+            let mark = fetched.times.map {
+                CacheMark(generation: started, fetchedAt: fetched.snapshot.fetchedAt, times: $0)
+            }
+            cache(fetched.snapshot, mark: mark)
+        }
+        return snapshot
     }
 
     /// Sample-data pin: same cache rewrite as a live pin, no Firefox Sync.

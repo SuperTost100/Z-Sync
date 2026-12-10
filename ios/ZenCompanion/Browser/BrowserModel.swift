@@ -467,7 +467,9 @@ final class BrowserModel {
             let currentId = snapshot.spaces.indices.contains(selectedIndex)
                 ? snapshot.spaces[selectedIndex].id
                 : preferences.string(PreferenceKeys.lastSpaceId, scope: .appGroup)
-            snapshot = fresh
+            // Only the fetch time differs: keep the published snapshot so
+            // nothing observing it redraws.
+            if !fresh.hasSameContent(as: snapshot) { snapshot = fresh }
             favicons.prefetch(from: fresh)
             if let currentId,
                let index = fresh.spaces.firstIndex(where: { $0.id == currentId }) {
@@ -508,13 +510,15 @@ final class BrowserModel {
         reloading = true
         defer { reloading = false }
         do {
-            let fresh = try await repository.refresh()
+            let fresh = try await repository.refreshIfChanged()
             loadError = nil
             guard !fresh.spaces.isEmpty else { return }
             let currentId = snapshot.spaces.indices.contains(selectedIndex)
                 ? snapshot.spaces[selectedIndex].id
                 : preferences.string(PreferenceKeys.lastSpaceId, scope: .appGroup)
-            snapshot = fresh
+            // Only the fetch time differs: keep the published snapshot so
+            // nothing observing it redraws.
+            if !fresh.hasSameContent(as: snapshot) { snapshot = fresh }
             favicons.prefetch(from: fresh)
             if let currentId,
                let index = fresh.spaces.firstIndex(where: { $0.id == currentId }) {

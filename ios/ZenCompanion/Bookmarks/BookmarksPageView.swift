@@ -115,7 +115,7 @@ struct BookmarksPageView: View {
         // back to the app reads the file again, if this page is the visible one.
         .onChange(of: scenePhase) { _, phase in
             guard phase == .active, model.isActive else { return }
-            Task { await model.load() }
+            Task { await model.load(onlyIfChanged: true) }
         }
         .alert(String(localized: "bookmarks.rename_title"), isPresented: renameShown) {
             TextField(String(localized: "bookmarks.rename_placeholder"), text: $renameDraft)
