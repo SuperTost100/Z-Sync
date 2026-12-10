@@ -125,6 +125,7 @@ import androidx.compose.ui.zIndex
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
@@ -3551,6 +3552,10 @@ private fun MiniBrowserFindBar(
     onClose: () -> Unit,
 ) {
     val zen = LocalZenColors.current
+    // The bar opens to be typed into: the field takes the focus, and with it
+    // the keyboard, as soon as it exists.
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3577,7 +3582,7 @@ private fun MiniBrowserFindBar(
                 cursorBrush = SolidColor(zen.ink),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
                 keyboardActions = KeyboardActions(onSearch = { onNext() }),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).focusRequester(focusRequester),
                 decorationBox = { inner ->
                     Box(contentAlignment = Alignment.CenterStart) {
                         if (query.isEmpty()) {
