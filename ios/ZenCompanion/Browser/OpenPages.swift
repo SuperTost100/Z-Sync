@@ -669,6 +669,8 @@ final class OpenPagesStore: MiniBrowserPageHost {
         pages = []
         activeID = nil
         discardPrivateData(of: gone)
+        // Nothing still waiting may bring a file back.
+        PageFileWriter.cancel(in: directory)
         try? FileManager.default.removeItem(at: directory)
         for page in gone { shotFiles.remove(fileURL(page.id, "jpg")) }
     }
@@ -718,6 +720,7 @@ final class OpenPagesStore: MiniBrowserPageHost {
     func saveStayingPages() {
         for page in pages { saveIfItStays(page) }
         persist()
+        PageFileWriter.flush()
     }
 
     /// Pages past the chosen lifetime close by themselves. The page on
@@ -975,13 +978,12 @@ final class OpenPagesStore: MiniBrowserPageHost {
 
     private func writeHistory(_ history: Any, of page: OpenPage) {
         guard page.isKept, let data = history as? Data else { return }
-        ensureDirectory()
-        try? data.write(to: fileURL(page.id, "state"), options: .atomic)
+        PageFileWriter.write(fileURL(page.id, "state")) { data }
     }
 
     private func storedHistory(of page: OpenPage) -> Any? {
         guard page.isKept else { return nil }
-        return try? Data(contentsOf: fileURL(page.id, "state"))
+        return PageFileWriter.read(fileURL(page.id, "state"))
     }
 
     // MARK: - System
@@ -1012,6 +1014,7 @@ final class OpenPagesStore: MiniBrowserPageHost {
             saveHistory(of: page)
         }
         persist()
+        PageFileWriter.flush()
     }
 
     // MARK: - Files
@@ -1022,14 +1025,18 @@ final class OpenPagesStore: MiniBrowserPageHost {
 
     private func removeFiles(of page: OpenPage) {
         try? FileManager.default.removeItem(at: fileURL(page.id, "jpg"))
-        try? FileManager.default.removeItem(at: fileURL(page.id, "state"))
+        PageFileWriter.write(fileURL(page.id, "state")) { nil }
         // Once more after the picture writes asked for before this: one still
         // under way would bring the file back.
         shotFiles.remove(fileURL(page.id, "jpg"))
     }
 
-    /// Never in a device backup: the pages are local by promise.
     private func ensureDirectory() {
+        Self.ensureDirectory(directory)
+    }
+
+    /// Never in a device backup: the pages are local by promise.
+    fileprivate nonisolated static func ensureDirectory(_ directory: URL) {
         guard !FileManager.default.fileExists(atPath: directory.path) else { return }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var values = URLResourceValues()
@@ -1048,10 +1055,11 @@ final class OpenPagesStore: MiniBrowserPageHost {
                 privateDataID: page.model.privateDataID, isPrivate: nil
             )
         }
-        ensureDirectory()
-        guard let data = try? JSONEncoder().encode(saved) else { return }
-        // The list in memory still holds; the next write tries again.
-        try? data.write(to: directory.appendingPathComponent(Self.fileName), options: .atomic)
+        // Encoded and written off the main thread. The list in memory still
+        // holds if that fails; the next write tries again.
+        PageFileWriter.write(directory.appendingPathComponent(Self.fileName)) {
+            try? JSONEncoder().encode(saved)
+        }
     }
 
     /// Writes the pages that stay down now, without waiting for the next
@@ -1059,6 +1067,7 @@ final class OpenPagesStore: MiniBrowserPageHost {
     /// here.
     func writeKeptPages() {
         persist()
+        PageFileWriter.flush()
     }
 
     private struct SavedPage: Codable {
@@ -1084,7 +1093,7 @@ final class OpenPagesStore: MiniBrowserPageHost {
     private static let fileName = "pages.json"
 
     private static func read(from directory: URL) -> [SavedPage] {
-        guard let data = try? Data(contentsOf: directory.appendingPathComponent(fileName)) else { return [] }
+        guard let data = PageFileWriter.read(directory.appendingPathComponent(fileName)) else { return [] }
         // A damaged file loses the list, not the app. A page written without
         // an address — by an older build, or a kept page that never loaded —
         // has nothing to reopen and goes.
@@ -1117,5 +1126,64 @@ final class ShotFiles: Sendable {
     /// Returns once every write and removal asked for so far is done.
     func waitUntilDone() {
         queue.sync {}
+    }
+}
+
+/// Writes the page list and the pages' history files off the main thread.
+/// One serial queue takes every write, so none overtakes an earlier one, and a
+/// burst of changes to one file writes it once. Writes are atomic: a reader
+/// finds the old file or the new one, never half of one.
+enum PageFileWriter {
+    private static let queue = DispatchQueue(label: "OpenPagesStore.files", qos: .utility)
+    private static let lock = NSLock()
+    /// The newest content waiting for each file; nil content removes the file.
+    private static var waiting: [URL: () -> Data?] = [:]
+    /// How long a change waits for the next one. A process killed within it
+    /// loses that change; going to the background writes everything at once.
+    private static let delay: DispatchTimeInterval = .milliseconds(250)
+
+    /// Writes [contents] to [file] shortly, or removes it when they are nil.
+    static func write(_ file: URL, _ contents: @escaping () -> Data?) {
+        let scheduled = lock.withLock { () -> Bool in
+            defer { waiting[file] = contents }
+            return waiting[file] != nil
+        }
+        guard !scheduled else { return }
+        queue.asyncAfter(deadline: .now() + delay) { perform(file) }
+    }
+
+    /// Writes everything waiting, and returns once it is on disk.
+    static func flush() {
+        queue.sync {
+            for file in lock.withLock({ Array(waiting.keys) }) { perform(file) }
+        }
+    }
+
+    /// Reads [file] as the writes before this call left it.
+    static func read(_ file: URL) -> Data? {
+        queue.sync { () -> Data? in
+            perform(file)
+            return try? Data(contentsOf: file)
+        }
+    }
+
+    /// Drops what waits for files in [directory], once any write under way
+    /// has finished, so the directory can go.
+    static func cancel(in directory: URL) {
+        queue.sync {
+            lock.withLock {
+                waiting = waiting.filter { $0.key.deletingLastPathComponent().path != directory.path }
+            }
+        }
+    }
+
+    private static func perform(_ file: URL) {
+        guard let contents = lock.withLock({ waiting.removeValue(forKey: file) }) else { return }
+        guard let data = contents() else {
+            try? FileManager.default.removeItem(at: file)
+            return
+        }
+        OpenPagesStore.ensureDirectory(file.deletingLastPathComponent())
+        try? data.write(to: file, options: .atomic)
     }
 }

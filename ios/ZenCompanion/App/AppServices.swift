@@ -141,6 +141,8 @@ struct LiveSpacesRepository: SpacesRepository {
 @MainActor
 protocol FaviconPrefetching {
     func prefetch(from snapshot: ZenSnapshot)
+    /// Icons that were not found are asked for again (pull to refresh).
+    func forgetFailures()
 }
 
 struct LiveFaviconPrefetcher: FaviconPrefetching {
@@ -148,6 +150,10 @@ struct LiveFaviconPrefetcher: FaviconPrefetching {
 
     func prefetch(from snapshot: ZenSnapshot) {
         FaviconLoader.shared.prefetch(from: snapshot)
+    }
+
+    func forgetFailures() {
+        FaviconLoader.shared.forgetFailures()
     }
 }
 

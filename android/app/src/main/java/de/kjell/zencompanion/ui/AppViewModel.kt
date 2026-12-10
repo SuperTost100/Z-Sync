@@ -702,6 +702,8 @@ class AppViewModel(
     fun refresh() {
         // Pull-to-refresh only exists with spaces, which only exist signed in.
         if (_session.value == null) return
+        // The reader asked: sites that had no icon are asked again too.
+        FaviconLoader.forgetFailures()
         viewModelScope.launch {
             var waited = 0L
             while (reloading && waited < 15_000L) {

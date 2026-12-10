@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import de.kjell.zencompanion.favicon.FaviconDecoder
 import de.kjell.zencompanion.favicon.FaviconDiscovery
+import de.kjell.zencompanion.favicon.FaviconLoader
 import de.kjell.zencompanion.favicon.FaviconResolver
 import de.kjell.zencompanion.sync.ZenSpaces
 import org.junit.Assert.assertEquals
@@ -11,7 +12,18 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.After
+import org.junit.Before
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.UnknownHostException
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.runBlocking
 
 /** Ports of FaviconTests.swift from ZenCompanionTests. */
 class FaviconResolverTests {
@@ -346,5 +358,151 @@ class FaviconDecoderTests {
             chunk("IHDR", ihdr.toByteArray()) +
             chunk("IDAT", idat) +
             chunk("IEND", ByteArray(0))
+    }
+}
+
+/**
+ * The loader against a stub network: what it asks for, and when it asks again.
+ * Pixels cannot be decoded on the JVM, so every site here answers without a
+ * usable icon, as an icon-less site does on a phone.
+ */
+class FaviconLoaderTests {
+    @get:org.junit.Rule val folder = TemporaryFolder()
+
+    private val requests = AtomicInteger()
+    @Volatile private var offline = false
+    private val network = FaviconLoader.openConnection
+
+    @Before
+    fun stubNetwork() {
+        FaviconLoader.clear()
+        FaviconLoader.openConnection = { url -> StubConnection(url) }
+    }
+
+    @After
+    fun restoreNetwork() {
+        FaviconLoader.openConnection = network
+        FaviconLoader.clear()
+    }
+
+    /** Each site's page links two icons that are missing; everything else is a 404. */
+    private inner class StubConnection(url: URL) : HttpURLConnection(url) {
+        private val page = url.host.endsWith(".example") && (url.path.isEmpty() || url.path == "/")
+
+        override fun getResponseCode(): Int {
+            requests.incrementAndGet()
+            if (offline) throw UnknownHostException(url.host)
+            return if (page) 200 else 404
+        }
+
+        override fun getContentType() = "text/html"
+        override fun getInputStream(): InputStream = ByteArrayInputStream(
+            """<head><link rel="apple-touch-icon" href="/apple-touch-icon.png">""".toByteArray() +
+                """<link rel="icon" sizes="32x32" href="/icon-32.png"></head>""".toByteArray(),
+        )
+        override fun getHeaderField(name: String?): String? = null
+        override fun connect() {}
+        override fun disconnect() {}
+        override fun usingProxy() = false
+    }
+
+    /** 10 tabs on 10 sites without an icon. */
+    private fun snapshot(sites: Int = 10): ZenSpaces.ZenSnapshot {
+        val tabs = (1..sites).map { ZenSpaces.ZenTab(id = "b$it", url = "https://bare-$it.example/", title = "B$it") }
+        return ZenSpaces.ZenSnapshot(
+            spaces = listOf(ZenSpaces.ZenSpace("s1", "Work", null, null, null, tabs.map { ZenSpaces.ZenItem.Tab(it) })),
+            essentials = emptyMap(),
+            fetchedAtMillis = 0,
+        )
+    }
+
+    private fun foreground(snapshot: ZenSpaces.ZenSnapshot): Int = runBlocking {
+        val before = requests.get()
+        FaviconLoader.prefetch(snapshot)?.join()
+        requests.get() - before
+    }
+
+    @Test
+    fun aSiteWithoutAnIconIsNotAskedAgainOnTheNextForeground() {
+        val snapshot = snapshot()
+        // Each site: its page, two declared icons, /favicon.ico, the logo service.
+        assertEquals(10 * 5, foreground(snapshot))
+        // Before this change every foreground asked all 10 sites again.
+        assertEquals(0, foreground(snapshot))
+    }
+
+    @Test
+    fun aPullToRefreshAsksAgainAtOnce() {
+        val snapshot = snapshot()
+        foreground(snapshot)
+
+        FaviconLoader.forgetFailures()
+
+        assertEquals(10 * 5, foreground(snapshot))
+    }
+
+    @Test
+    fun aLookupCutShortByTheNetworkIsTriedAgain() {
+        val snapshot = snapshot(sites = 1)
+        offline = true
+        assertTrue(foreground(snapshot) > 0)
+
+        offline = false
+        assertEquals(5, foreground(snapshot))
+        // Now the site has answered: not asked again.
+        assertEquals(0, foreground(snapshot))
+    }
+
+    /**
+     * The cache is listed for the first write and again only once the running
+     * total passes the cap; the cap still holds then.
+     */
+    @Test
+    fun theCacheIsListedOnceAndStillKeptUnderItsCap() {
+        val dir = folder.newFolder("icons")
+        var age = 1_000_000L
+        fun write(name: String, bytes: Int) = File(dir, name).apply {
+            writeBytes(ByteArray(bytes))
+            setLastModified(age)
+            age += 1_000
+        }
+
+        write("a", 10)
+        var total = FaviconLoader.storeTotal(10, null, dir, 100)
+        assertEquals(10L, total)
+
+        // A file only a listing would see: the next write under the cap does
+        // not list the cache, so it stays.
+        val stray = File(dir, "stray").apply { writeBytes(ByteArray(200)); setLastModified(1) }
+        write("b", 10)
+        total = FaviconLoader.storeTotal(10, total, dir, 100)
+        assertEquals(20L, total)
+        assertTrue(stray.exists())
+
+        // Passing the cap lists the cache and drops the oldest files first.
+        write("c", 90)
+        total = FaviconLoader.storeTotal(90, total, dir, 100)
+        assertEquals(100L, total)
+        assertFalse(stray.exists())
+        assertFalse(File(dir, "a").exists())
+        assertTrue(File(dir, "b").exists())
+        assertTrue(File(dir, "c").exists())
+    }
+
+    /**
+     * A file larger than any place shows it is decoded at a power-of-two
+     * fraction that still covers the largest icon (72 dp) on that screen.
+     */
+    @Test
+    fun aLargeIconIsSampledDownOnlyAsFarAsTheLargestSizeShown() {
+        // 72 dp at xxhdpi (3x) is 216 px; at xxxhdpi (4x) 288 px.
+        assertEquals(2, FaviconDecoder.sampleSize(512, 512, 216))
+        assertEquals(1, FaviconDecoder.sampleSize(512, 512, 288))
+        assertEquals(4, FaviconDecoder.sampleSize(1024, 1024, 216))
+        assertEquals(1, FaviconDecoder.sampleSize(180, 180, 216))
+        // Both sides stay covered.
+        assertEquals(1, FaviconDecoder.sampleSize(600, 300, 216))
+        // Bounds that could not be read decode as before.
+        assertEquals(1, FaviconDecoder.sampleSize(0, 0, 216))
     }
 }

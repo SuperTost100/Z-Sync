@@ -499,6 +499,53 @@ final class OpenPagesTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
     }
 
+    // MARK: - Writing
+
+    /// Going to the background writes the list at once, not after the
+    /// writer's short wait.
+    func testGoingToTheBackgroundWritesTheListAtOnce() throws {
+        let directory = tempDirectory()
+        let pages = store(directory: directory)
+        let page = pages.open(url: a)
+
+        pages.saveStayingPages()
+
+        let data = try Data(contentsOf: directory.appendingPathComponent("pages.json"))
+        XCTAssertTrue(String(decoding: data, as: UTF8.self).contains(page.id))
+    }
+
+    /// A burst of changes to one file writes the newest content once.
+    func testABurstOfWritesToOneFileWritesItOnce() throws {
+        let file = tempDirectory().appendingPathComponent("burst.json")
+        let made = Made()
+        for value in ["a", "b", "c"] {
+            PageFileWriter.write(file) {
+                made.add(value)
+                return Data(value.utf8)
+            }
+        }
+
+        PageFileWriter.flush()
+
+        XCTAssertEqual(made.values, ["c"])
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "c")
+    }
+
+    /// Writes and removals of one file land in the order they were asked for.
+    func testWritesToOneFileKeepTheirOrder() {
+        let file = tempDirectory().appendingPathComponent("order.state")
+        PageFileWriter.write(file) { Data("old".utf8) }
+        PageFileWriter.flush()
+        PageFileWriter.write(file) { nil }
+        PageFileWriter.write(file) { Data("new".utf8) }
+        XCTAssertEqual(PageFileWriter.read(file), Data("new".utf8))
+
+        PageFileWriter.write(file) { Data("newer".utf8) }
+        PageFileWriter.write(file) { nil }
+        PageFileWriter.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
     // MARK: - Last tab
 
     func testReopenLastUsedBringsBackThePageOnScreenLast() {
@@ -723,5 +770,17 @@ final class OpenPagesTests: XCTestCase {
         )
 
         XCTAssertEqual(events, ["resign", "slide"])
+    }
+}
+
+/// What a writer's contents gave, in the order the queue asked for them.
+private final class Made: @unchecked Sendable {
+    private let lock = NSLock()
+    private var made: [String] = []
+
+    var values: [String] { lock.withLock { made } }
+
+    func add(_ value: String) {
+        lock.withLock { made.append(value) }
     }
 }

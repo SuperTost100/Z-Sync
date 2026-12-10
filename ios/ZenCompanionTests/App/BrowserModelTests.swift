@@ -333,6 +333,28 @@ final class BrowserModelTests: XCTestCase {
         XCTAssertTrue(model.snapshot.spaces.isEmpty)
     }
 
+    /// A pull to refresh asks again for icons that were not found; coming
+    /// back to the foreground does not.
+    func testOnlyAPullToRefreshAsksAgainForMissingIcons() async {
+        let repo = FakeSpacesRepository()
+        repo.cached = snapshot(["a"])
+        repo.refreshResult = .success(snapshot(["a"]))
+        let favicons = FakeFaviconPrefetcher()
+        let model = BrowserModel(
+            account: account(),
+            repository: repo,
+            preferences: FakePreferences(),
+            favicons: favicons
+        )
+
+        await model.initialLoad()
+        await model.sceneBecameActive()
+        XCTAssertEqual(favicons.forgotFailures, 0)
+
+        await model.manualRefresh()
+        XCTAssertEqual(favicons.forgotFailures, 1)
+    }
+
     // MARK: - Signed out
 
     func testSignedOutNeverReadsOrRefreshesTheAccount() async {
@@ -885,9 +907,14 @@ final class FakePreferences: PreferencesStoring {
 @MainActor
 private final class FakeFaviconPrefetcher: FaviconPrefetching {
     private(set) var prefetchedSnapshots: [ZenCompanion.ZenSnapshot] = []
+    private(set) var forgotFailures = 0
 
     func prefetch(from snapshot: ZenCompanion.ZenSnapshot) {
         prefetchedSnapshots.append(snapshot)
+    }
+
+    func forgetFailures() {
+        forgotFailures += 1
     }
 }
 

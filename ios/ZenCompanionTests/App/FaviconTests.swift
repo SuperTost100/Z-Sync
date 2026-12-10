@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import ZenCompanion
 
@@ -198,4 +199,227 @@ final class FaviconDecoderTests: XCTestCase {
         XCTAssertNil(FaviconDecoder.image(from: Data()))
         XCTAssertNil(FaviconDecoder.image(from: Data("nope".utf8)))
     }
+
+    /// A touch icon larger than any place shows it is decoded at the largest
+    /// size shown (72 pt at 3x); smaller icons keep their own size.
+    func testALargeIconIsDecodedAtTheLargestSizeShown() {
+        XCTAssertEqual(FaviconDecoder.maxPixelSize, 216)
+        let large = FaviconDecoder.image(from: faviconPNG(512, 512))
+        XCTAssertEqual(large?.cgImage?.width, 216)
+        XCTAssertEqual(large?.cgImage?.height, 216)
+
+        let wide = FaviconDecoder.image(from: faviconPNG(600, 300))
+        XCTAssertEqual(wide?.cgImage?.width, 216)
+        XCTAssertEqual(wide?.cgImage?.height, 108)
+
+        let small = FaviconDecoder.image(from: faviconPNG(180, 180))
+        XCTAssertEqual(small?.cgImage?.width, 180)
+    }
+
+    /// An ICO still gives its largest frame, now at the size shown.
+    func testAnICOGivesItsLargestFrame() {
+        let ico = faviconICO([faviconPNG(32, 32), faviconPNG(256, 256), faviconPNG(16, 16)])
+        let image = FaviconDecoder.image(from: ico)
+        XCTAssertEqual(image?.cgImage?.width, 216)
+
+        let small = FaviconDecoder.image(from: faviconICO([faviconPNG(16, 16), faviconPNG(48, 48)]))
+        XCTAssertEqual(small?.cgImage?.width, 48)
+    }
+}
+
+/// The loader against a stub network: what it asks for, and when it asks again.
+final class FaviconLoaderTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        FaviconLoader.protocolClasses = [FaviconStub.self]
+        FaviconLoader.shared.removeAll()
+        FaviconStub.reset()
+    }
+
+    override func tearDown() {
+        FaviconLoader.shared.removeAll()
+        FaviconLoader.protocolClasses = []
+        FaviconStub.reset()
+        super.tearDown()
+    }
+
+    /// 50 tabs on 50 sites; the last 10 sites answer but have no usable icon.
+    private func fixture() -> ZenSnapshot {
+        let withIcon = (1...40).map { ZenTab(id: "i\($0)", url: "https://icon-\($0).example/", title: "I\($0)") }
+        let without = (1...10).map { ZenTab(id: "b\($0)", url: "https://bare-\($0).example/", title: "B\($0)") }
+        return ZenSnapshot(
+            spaces: [ZenSpace(id: "s1", name: "Work", pinned: (withIcon + without).map { .tab($0) })],
+            essentials: [:],
+            fetchedAt: Date()
+        )
+    }
+
+    private func foreground(_ snapshot: ZenSnapshot) async -> Int {
+        let before = FaviconStub.requests.count
+        await FaviconLoader.shared.prefetch(from: snapshot)?.value
+        return FaviconStub.requests.count - before
+    }
+
+    func testASiteWithoutAnIconIsNotAskedAgainOnTheNextForeground() async {
+        let snapshot = fixture()
+
+        // Each site with an icon: its page and the icon. Each site without:
+        // its page, two declared icons, /favicon.ico and the logo service.
+        let first = await foreground(snapshot)
+        XCTAssertEqual(first, 40 * 2 + 10 * 5)
+        XCTAssertNotNil(FaviconLoader.shared.cached(pageURL: "https://icon-1.example/", directURL: nil))
+
+        // Before this change every foreground asked the 10 sites again.
+        let second = await foreground(snapshot)
+        XCTAssertEqual(second, 0)
+    }
+
+    func testAPullToRefreshAsksAgainAtOnce() async {
+        let snapshot = fixture()
+        _ = await foreground(snapshot)
+
+        // What every foreground used to cost.
+        FaviconLoader.shared.forgetFailures()
+        let forced = await foreground(snapshot)
+        XCTAssertEqual(forced, 10 * 5)
+    }
+
+    func testALookupCutShortByTheNetworkIsTriedAgain() async {
+        let snapshot = ZenSnapshot(
+            spaces: [ZenSpace(id: "s1", name: "Work", pinned: [.tab(ZenTab(id: "a", url: "https://icon-1.example/", title: "A"))])],
+            essentials: [:],
+            fetchedAt: Date()
+        )
+        FaviconStub.offline = true
+        let offline = await foreground(snapshot)
+        XCTAssertGreaterThan(offline, 0)
+        XCTAssertNil(FaviconLoader.shared.cached(pageURL: "https://icon-1.example/", directURL: nil))
+
+        FaviconStub.offline = false
+        let online = await foreground(snapshot)
+        XCTAssertEqual(online, 2)
+        XCTAssertNotNil(FaviconLoader.shared.cached(pageURL: "https://icon-1.example/", directURL: nil))
+    }
+
+    /// The store is listed for the first write and again only once the
+    /// running total passes the cap; the cap still holds then.
+    func testTheStoreIsListedOnceAndStillKeptUnderItsCap() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func write(_ name: String, _ bytes: Int, age: TimeInterval) throws {
+            let file = dir.appendingPathComponent(name)
+            try Data(count: bytes).write(to: file)
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date().addingTimeInterval(-age)], ofItemAtPath: file.path
+            )
+        }
+        func exists(_ name: String) -> Bool {
+            FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path)
+        }
+
+        try write("a", 10, age: 300)
+        var total = FaviconLoader.storeTotal(after: 10, counted: nil, dir: dir, maxBytes: 100)
+        XCTAssertEqual(total, 10)
+
+        // A file only a listing would see: the next write under the cap does
+        // not list the store, so it stays.
+        try write("stray", 200, age: 400)
+        try write("b", 10, age: 200)
+        total = FaviconLoader.storeTotal(after: 10, counted: total, dir: dir, maxBytes: 100)
+        XCTAssertEqual(total, 20)
+        XCTAssertTrue(exists("stray"))
+
+        // Passing the cap lists the store and drops the oldest files first.
+        try write("c", 90, age: 100)
+        total = FaviconLoader.storeTotal(after: 90, counted: total, dir: dir, maxBytes: 100)
+        XCTAssertEqual(total, 100)
+        XCTAssertFalse(exists("stray"))
+        XCTAssertFalse(exists("a"))
+        XCTAssertTrue(exists("b"))
+        XCTAssertTrue(exists("c"))
+    }
+}
+
+/// Answers the loader's requests in place of the network, and counts them.
+/// Hosts named `icon-…` serve a page that links `/icon.png`; other hosts serve
+/// a page whose declared icons are missing. Everything else is a 404.
+private final class FaviconStub: URLProtocol {
+    private static let lock = NSLock()
+    private static var recorded: [URL] = []
+    private static var unreachable = false
+    private static let icon = faviconPNG(32, 32)
+
+    static var requests: [URL] { lock.withLock { recorded } }
+    static var offline: Bool {
+        get { lock.withLock { unreachable } }
+        set { lock.withLock { unreachable = newValue } }
+    }
+
+    static func reset() {
+        lock.withLock {
+            recorded = []
+            unreachable = false
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url, let client else { return }
+        Self.lock.withLock { Self.recorded.append(url) }
+        if Self.offline {
+            client.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
+        let host = url.host ?? ""
+        let hasIcon = host.hasPrefix("icon-")
+        var body: Data?
+        var type = "text/html"
+        if url.path == "/", host.hasSuffix(".example") {
+            body = Data((hasIcon
+                ? #"<head><link rel="icon" href="/icon.png"></head>"#
+                : #"<head><link rel="apple-touch-icon" href="/apple-touch-icon.png"><link rel="icon" sizes="32x32" href="/icon-32.png"></head>"#
+            ).utf8)
+        } else if url.path == "/icon.png", hasIcon {
+            body = Self.icon
+            type = "image/png"
+        }
+        let response = HTTPURLResponse(
+            url: url, statusCode: body == nil ? 404 : 200, httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": type]
+        )!
+        client.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if let body { client.urlProtocol(self, didLoad: body) }
+        client.urlProtocolDidFinishLoading(self)
+    }
+}
+
+private func faviconPNG(_ width: Int, _ height: Int) -> Data {
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    return UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).pngData { context in
+        UIColor.systemOrange.setFill()
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    }
+}
+
+/// An ICO holding PNG frames, as browsers and ImageIO read them.
+private func faviconICO(_ frames: [Data]) -> Data {
+    func le16(_ value: Int) -> [UInt8] { [UInt8(value & 0xFF), UInt8((value >> 8) & 0xFF)] }
+    func le32(_ value: Int) -> [UInt8] { le16(value & 0xFFFF) + le16((value >> 16) & 0xFFFF) }
+    var header: [UInt8] = [0, 0, 1, 0] + le16(frames.count)
+    var payload = Data()
+    var offset = 6 + 16 * frames.count
+    for frame in frames {
+        let image = UIImage(data: frame)!
+        let side = Int(image.size.width)
+        header += [UInt8(side >= 256 ? 0 : side), UInt8(side >= 256 ? 0 : side), 0, 0]
+        header += le16(1) + le16(32) + le32(frame.count) + le32(offset)
+        payload.append(frame)
+        offset += frame.count
+    }
+    return Data(header) + payload
 }

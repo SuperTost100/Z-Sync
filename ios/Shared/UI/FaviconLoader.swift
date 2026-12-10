@@ -97,6 +97,11 @@ enum FaviconResolver {
 }
 
 enum FaviconDecoder {
+    /// The largest icon on screen is the share sheet's at 72 pt, on a 3x
+    /// screen. A bigger file (a 512 px touch icon) is decoded at this size, so
+    /// it costs a fraction of the memory and looks the same everywhere.
+    static let maxPixelSize = 72 * 3
+
     /// Picks the largest reasonably-sized frame so multi-resolution ICOs
     /// don't decode as a 16×16 smudge — or fail outright, which
     /// `UIImage(data:)` does on some ICO payloads.
@@ -104,19 +109,39 @@ enum FaviconDecoder {
         guard data.count > 8 else { return nil }
         if let source = CGImageSourceCreateWithData(data as CFData, nil) {
             let count = CGImageSourceGetCount(source)
-            var best: CGImage?
-            var bestArea = 0
+            var best: (index: Int, area: Int)?
             for index in 0..<max(count, 1) {
-                guard let cgImage = CGImageSourceCreateImageAtIndex(source, index, nil) else { continue }
-                let area = cgImage.width * cgImage.height
-                if area > bestArea {
-                    bestArea = area
-                    best = cgImage
-                }
+                guard let size = pixelSize(source, at: index) else { continue }
+                let area = size.width * size.height
+                if area > best?.area ?? 0 { best = (index, area) }
             }
-            if let best { return UIImage(cgImage: best) }
+            if let best, let image = decode(source, at: best.index) { return UIImage(cgImage: image) }
         }
         return UIImage(data: data)
+    }
+
+    /// The frame's size from its header; decodes the frame when the header has none.
+    private static func pixelSize(_ source: CGImageSource, at index: Int) -> (width: Int, height: Int)? {
+        if let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any],
+           let width = properties[kCGImagePropertyPixelWidth] as? Int,
+           let height = properties[kCGImagePropertyPixelHeight] as? Int {
+            return (width, height)
+        }
+        guard let image = CGImageSourceCreateImageAtIndex(source, index, nil) else { return nil }
+        return (image.width, image.height)
+    }
+
+    /// Full size up to [maxPixelSize]; a larger frame is decoded straight to it.
+    private static func decode(_ source: CGImageSource, at index: Int) -> CGImage? {
+        guard let size = pixelSize(source, at: index), max(size.width, size.height) > maxPixelSize else {
+            return CGImageSourceCreateImageAtIndex(source, index, nil)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(source, index, nil)
     }
 }
 
@@ -138,12 +163,17 @@ final class FaviconLoader: @unchecked Sendable {
     /// cacheKey → time of last failure. Entries expire so a transient blip does
     /// not hide an icon for the whole session.
     private var failed: [String: Date] = [:]
+    /// cacheKey → time the site answered without a usable icon. Kept across
+    /// refreshes for [noIconTTL], so a foreground does not ask an icon-less
+    /// site again. A pull to refresh forgets it.
+    private var noIcon: [String: Date] = [:]
     /// Host key to the icon URL that decoded. Cold starts skip the HTML fetch.
     private var resolved: [String: String] = [:]
     private var indexLoaded = false
 
     private static let maxIconBytes = 512 * 1024
     private static let failedTTL: TimeInterval = 60
+    private static let noIconTTL: TimeInterval = 24 * 60 * 60
     /// Own disk store for icon bytes (raw or rasterized SVG). URLCache is not
     /// used: we need a TTL, a size cap, and control over SVG rasters.
     private static let diskMaxBytes: Int64 = 40 * 1024 * 1024
@@ -154,11 +184,21 @@ final class FaviconLoader: @unchecked Sendable {
         cache.removeAllObjects()
         lock.withLock {
             failed.removeAll()
+            noIcon.removeAll()
             resolved.removeAll()
             indexLoaded = true
             if let file = Self.indexFile { try? FileManager.default.removeItem(at: file) }
         }
         if let dir = Self.storeDir { try? FileManager.default.removeItem(at: dir) }
+        Self.storeLock.withLock { Self.storeBytes = nil }
+    }
+
+    /// Lookups that failed are tried again on the next request (pull to refresh).
+    func forgetFailures() {
+        lock.withLock {
+            failed.removeAll()
+            noIcon.removeAll()
+        }
     }
 
     func cached(pageURL: String, directURL: String?, dataURL: String? = nil) -> UIImage? {
@@ -177,8 +217,15 @@ final class FaviconLoader: @unchecked Sendable {
                 }
                 failed[key] = nil
             }
+            if let when = noIcon[key] {
+                if Date().timeIntervalSince(when) < Self.noIconTTL {
+                    return Task { nil }
+                }
+                noIcon[key] = nil
+            }
             let created = Task.detached(priority: .utility) {
-                let fetched = await Self.load(pageURL: pageURL, directURL: directURL, dataURL: dataURL)
+                let attempt = LoadAttempt()
+                let fetched = await Self.load(pageURL: pageURL, directURL: directURL, dataURL: dataURL, attempt: attempt)
                 let loader = FaviconLoader.shared
                 loader.lock.withLock {
                     if let fetched {
@@ -188,8 +235,10 @@ final class FaviconLoader: @unchecked Sendable {
                             cost: fetched.cgImage.map { $0.width * $0.height * 4 } ?? 0
                         )
                         loader.failed[key] = nil
-                    } else {
+                    } else if attempt.interrupted {
                         loader.failed[key] = Date()
+                    } else {
+                        loader.noIcon[key] = Date()
                     }
                     loader.inflight[key] = nil
                 }
@@ -201,12 +250,16 @@ final class FaviconLoader: @unchecked Sendable {
         return await task.value
     }
 
-    func prefetch(from snapshot: ZenSnapshot) {
+    /// Loads every icon of the snapshot that is not in memory yet. A lookup the
+    /// network cut short is tried again; a site that answered without an icon
+    /// is not, until [noIconTTL] has passed or a pull to refresh forgets it.
+    @discardableResult
+    func prefetch(from snapshot: ZenSnapshot) -> Task<Void, Never>? {
         let requests = FaviconResolver.requests(in: snapshot)
-        guard !requests.isEmpty else { return }
+        guard !requests.isEmpty else { return nil }
         lock.withLock { failed.removeAll() }
         pruneIndex(keeping: requests)
-        Task.detached(priority: .utility) {
+        return Task.detached(priority: .utility) {
             await withTaskGroup(of: Void.self) { group in
                 var iterator = requests.makeIterator()
                 func enqueue() {
@@ -225,14 +278,21 @@ final class FaviconLoader: @unchecked Sendable {
         }
     }
 
-    private static func load(pageURL: String, directURL: String?, dataURL: String?) async -> UIImage? {
+    /// What one load ran into. Its requests run one after another.
+    private final class LoadAttempt: @unchecked Sendable {
+        /// A request got no full answer: offline, timed out, host not found,
+        /// or the connection dropped. Such a miss is tried again soon.
+        var interrupted = false
+    }
+
+    private static func load(pageURL: String, directURL: String?, dataURL: String?, attempt: LoadAttempt) async -> UIImage? {
         // A synced data: icon is a real image. Raster payloads (PNG/ICO) decode
         // in memory: instant, offline. An SVG payload is kept as a last resort,
         // because a live network image is usually crisper.
         let svgData = dataURL.flatMap { isSvgData($0) ? $0 : nil }
         if let dataURL, svgData == nil, let image = decodeDataURL(dataURL) { return image }
         if let direct = FaviconResolver.url(pageURL: pageURL, directURL: directURL),
-           let image = await fetchCandidate(direct) {
+           let image = await fetchCandidate(direct, attempt) {
             return image
         }
         // One key per tab and one per site; the site key keys the persisted index
@@ -242,7 +302,7 @@ final class FaviconLoader: @unchecked Sendable {
         let page = FaviconDiscovery.documentURL(from: pageURL)
         if let page, !FaviconDiscovery.isLoopback(page) {
             if let remembered = FaviconLoader.shared.rememberedURL(for: siteKey),
-               let image = await fetchCandidate(remembered) {
+               let image = await fetchCandidate(remembered, attempt) {
                 return image
             }
             let candidates: [URL]
@@ -250,7 +310,7 @@ final class FaviconLoader: @unchecked Sendable {
                 // The logged-out document is a sign-in wall or the wrong mark.
                 // One small file, no HTML. The tab does not have to be opened here.
                 candidates = FaviconDiscovery.candidates(html: nil, finalURL: nil, pageURL: page)
-            } else if let document = await fetchDocument(page) {
+            } else if let document = await fetchDocument(page, attempt) {
                 candidates = FaviconDiscovery.candidates(
                     html: document.html,
                     finalURL: document.finalURL,
@@ -260,16 +320,18 @@ final class FaviconLoader: @unchecked Sendable {
                 candidates = FaviconDiscovery.candidates(html: nil, finalURL: nil, pageURL: page)
             }
             for url in candidates.prefix(maxCandidates) {
-                if let image = await fetchCandidate(url) {
+                if let image = await fetchCandidate(url, attempt) {
                     FaviconLoader.shared.remember(siteKey, url: url)
                     return image
                 }
             }
         }
         // Nothing fetchable: render the synced SVG icon locally.
-        if let svgData, let svg = Self.svgString(from: svgData),
-           let image = await SvgRasterizer.rasterize(svg, size: 128) {
-            return image
+        if let svgData, let svg = Self.svgString(from: svgData) {
+            if let image = await SvgRasterizer.rasterize(svg, size: 128) { return image }
+            // The renderer can time out (a web view in the background): not
+            // the site's answer, so it is tried again soon.
+            attempt.interrupted = true
         }
         // Last resort: the site blocks scraping or has no discoverable icon
         // (login redirect, 403, no <link>). Ask a public logo service for the
@@ -277,7 +339,7 @@ final class FaviconLoader: @unchecked Sendable {
         if let page, !FaviconDiscovery.isLoopback(page),
            let host = page.host?.lowercased(), !host.isEmpty, !isPrivateHost(host),
            let service = URL(string: "https://www.google.com/s2/favicons?domain=\(host)&sz=128"),
-           let image = await fetchImage(service) {
+           let image = await fetchImage(service, attempt) {
             FaviconLoader.shared.remember(siteKey, url: service)
             return image
         }
@@ -291,9 +353,9 @@ final class FaviconLoader: @unchecked Sendable {
      * accepting raster bytes or SVG markup. The caller does not have to know
      * which it is, so a declared SVG served from a non-`.svg` URL still works.
      */
-    private static func fetchCandidate(_ url: URL) async -> UIImage? {
+    private static func fetchCandidate(_ url: URL, _ attempt: LoadAttempt) async -> UIImage? {
         if let cached = cachedImage(url) { return cached }
-        guard let data = await fetchBytes(url) else { return nil }
+        guard let data = await fetchBytes(url, attempt) else { return nil }
         if let raster = FaviconDecoder.image(from: data) {
             storeImage(url, data: data)
             return raster
@@ -306,9 +368,15 @@ final class FaviconLoader: @unchecked Sendable {
     }
 
     /// Capped GET (512 KB, capped while streaming) with no cookies.
-    private static func fetchBytes(_ url: URL) async -> Data? {
-        await CappedDataFetcher(limit: maxIconBytes).fetch(url, userAgent: browserUserAgent, timeout: 12)
+    private static func fetchBytes(_ url: URL, _ attempt: LoadAttempt) async -> Data? {
+        let fetcher = CappedDataFetcher(limit: maxIconBytes)
+        let data = await fetcher.fetch(url, userAgent: browserUserAgent, timeout: 12)
+        if fetcher.interrupted { attempt.interrupted = true }
+        return data
     }
+
+    /// Tests answer icon requests with a stub `URLProtocol` put here.
+    static var protocolClasses: [AnyClass] = []
 
     private static func isSvgData(_ dataURL: String) -> Bool {
         dataURL.lowercased().hasPrefix("data:image/svg")
@@ -429,9 +497,9 @@ final class FaviconLoader: @unchecked Sendable {
     }
 
     /// Raster-only fetch (direct URL, logo service): disk cache, then network.
-    private static func fetchImage(_ url: URL) async -> UIImage? {
+    private static func fetchImage(_ url: URL, _ attempt: LoadAttempt) async -> UIImage? {
         if let cached = cachedImage(url) { return cached }
-        guard let data = await fetchBytes(url) else { return nil }
+        guard let data = await fetchBytes(url, attempt) else { return nil }
         guard let image = FaviconDecoder.image(from: data) else { return nil }
         storeImage(url, data: data)
         return image
@@ -473,21 +541,43 @@ final class FaviconLoader: @unchecked Sendable {
     private static func storeImage(_ url: URL, data: Data) {
         guard let file = storeFile(url) else { return }
         try? data.write(to: file, options: .atomic)
-        trimDiskStore()
+        noteStored(data.count)
     }
 
     private static func storeImage(_ url: URL, png: UIImage) {
         guard let file = storeFile(url), let data = png.pngData() else { return }
         try? data.write(to: file, options: .atomic)
-        trimDiskStore()
+        noteStored(data.count)
     }
 
-    /// Keeps the store under [diskMaxBytes], dropping the oldest files first.
-    private static func trimDiskStore() {
-        guard let dir = storeDir,
-              let files = try? FileManager.default.contentsOfDirectory(
+    /// Bytes in the store as last counted, plus every write since; nil until
+    /// this process first counts them.
+    private static var storeBytes: Int64?
+    private static let storeLock = NSLock()
+
+    private static func noteStored(_ bytes: Int) {
+        guard let dir = storeDir else { return }
+        storeLock.withLock {
+            storeBytes = storeTotal(after: Int64(bytes), counted: storeBytes, dir: dir, maxBytes: diskMaxBytes)
+        }
+    }
+
+    /// The store's size after a write of [written] bytes. The directory is
+    /// listed (and trimmed) only for the first write of the process and when
+    /// the running total passes [maxBytes]; other writes only add up. The
+    /// total never undercounts (an overwrite or an expired file counts until
+    /// the next listing), so the cap still holds.
+    static func storeTotal(after written: Int64, counted: Int64?, dir: URL, maxBytes: Int64) -> Int64 {
+        if let counted, counted + written <= maxBytes { return counted + written }
+        return trimDiskStore(dir, maxBytes: maxBytes)
+    }
+
+    /// Keeps the store under [maxBytes], dropping the oldest files first.
+    /// Returns the bytes left.
+    static func trimDiskStore(_ dir: URL, maxBytes: Int64) -> Int64 {
+        guard let files = try? FileManager.default.contentsOfDirectory(
                 at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]
-              ) else { return }
+              ) else { return 0 }
         var total: Int64 = 0
         var entries: [(URL, Date, Int64)] = []
         for file in files {
@@ -496,18 +586,22 @@ final class FaviconLoader: @unchecked Sendable {
             total += size
             entries.append((file, values?.contentModificationDate ?? .distantPast, size))
         }
-        guard total > diskMaxBytes else { return }
+        guard total > maxBytes else { return total }
         for (file, _, size) in entries.sorted(by: { $0.1 < $1.1 }) {
-            if total <= diskMaxBytes { break }
+            if total <= maxBytes { break }
             try? FileManager.default.removeItem(at: file)
             total -= size
         }
+        return total
     }
 
     /// Stops after 64KB. Icon links sit in `<head>`; a synced tab must not
     /// download the whole page the user never opened here.
-    private static func fetchDocument(_ url: URL) async -> (html: String, finalURL: URL)? {
-        await DocumentPrefixFetcher().fetch(url, userAgent: browserUserAgent)
+    private static func fetchDocument(_ url: URL, _ attempt: LoadAttempt) async -> (html: String, finalURL: URL)? {
+        let fetcher = DocumentPrefixFetcher()
+        let document = await fetcher.fetch(url, userAgent: browserUserAgent)
+        if fetcher.interrupted { attempt.interrupted = true }
+        return document
     }
 
     /// A browser UA: many sites omit icon links for clients that do not look like a browser.
@@ -521,9 +615,14 @@ private final class CappedDataFetcher: NSObject, URLSessionDataDelegate, @unchec
     private var continuation: CheckedContinuation<Data?, Never>?
     private var data = Data()
     private var accepted = false
+    private var failed = false
     private let limit: Int
 
     init(limit: Int) { self.limit = limit }
+
+    /// The request ended without a full answer (offline, timeout, dropped
+    /// connection), not because the site said no or the cap was reached.
+    var interrupted: Bool { lock.withLock { failed } }
 
     func fetch(_ url: URL, userAgent: String, timeout: TimeInterval) async -> Data? {
         let config = URLSessionConfiguration.ephemeral
@@ -533,6 +632,7 @@ private final class CappedDataFetcher: NSObject, URLSessionDataDelegate, @unchec
         config.httpCookieAcceptPolicy = .never
         config.httpCookieStorage = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if !FaviconLoader.protocolClasses.isEmpty { config.protocolClasses = FaviconLoader.protocolClasses }
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         var request = URLRequest(url: url)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -572,10 +672,17 @@ private final class CappedDataFetcher: NSObject, URLSessionDataDelegate, @unchec
         if full { dataTask.cancel() }
     }
 
+    /// Every cancel here is the fetcher's own (a refused answer, the cap).
+    static func wasInterrupted(_ error: Error?) -> Bool {
+        guard let error else { return false }
+        return (error as? URLError)?.code != .cancelled
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         let continuation = self.continuation
         self.continuation = nil
+        failed = Self.wasInterrupted(error)
         let payload: Data? = accepted && !data.isEmpty ? data : nil
         lock.unlock()
         continuation?.resume(returning: payload)
@@ -590,7 +697,10 @@ private final class DocumentPrefixFetcher: NSObject, URLSessionDataDelegate, @un
     private var contentType: String?
     private var finalURL: URL?
     private var accepted = false
+    private var failed = false
     private let limit = 65_536
+
+    var interrupted: Bool { lock.withLock { failed } }
 
     func fetch(_ url: URL, userAgent: String) async -> (html: String, finalURL: URL)? {
         let config = URLSessionConfiguration.ephemeral
@@ -599,6 +709,7 @@ private final class DocumentPrefixFetcher: NSObject, URLSessionDataDelegate, @un
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if !FaviconLoader.protocolClasses.isEmpty { config.protocolClasses = FaviconLoader.protocolClasses }
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         var request = URLRequest(url: url)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
@@ -653,6 +764,7 @@ private final class DocumentPrefixFetcher: NSObject, URLSessionDataDelegate, @un
         lock.lock()
         let continuation = self.continuation
         self.continuation = nil
+        failed = CappedDataFetcher.wasInterrupted(error)
         let payload: (html: String, finalURL: URL)?
         if accepted, let finalURL {
             let html = PageTitle.htmlString(from: data, contentType: contentType)
