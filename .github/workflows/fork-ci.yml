@@ -13,6 +13,10 @@ on:
         description: Regenerate the Xcode project with XcodeGen before testing
         type: boolean
         default: true
+      compile_fix:
+        description: Merge fix/xcode-26-6-typecheck into the iOS checkout first
+        type: boolean
+        default: true
 
 jobs:
   android:
@@ -52,6 +56,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
+      # Upstream main does not compile on Xcode 26.6 until the fix branch is
+      # merged there; fold it in so a branch cut from main can be tested.
+      - name: Merge the Xcode 26.6 compile fix
+        if: ${{ inputs.compile_fix }}
+        working-directory: .
+        run: |
+          git config user.name ci && git config user.email ci@example.invalid
+          git fetch --unshallow origin || true
+          git fetch origin fix/xcode-26-6-typecheck
+          git merge --no-edit FETCH_HEAD
       - name: Select newest Xcode
         run: |
           XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
