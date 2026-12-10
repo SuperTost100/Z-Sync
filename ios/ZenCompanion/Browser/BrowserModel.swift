@@ -409,6 +409,8 @@ final class BrowserModel {
     /// it would end as "cancelled" and show as a failed refresh, with a retry
     /// that the same cancelled task cannot run either.
     func manualRefresh() async {
+        // The reader asked: sites that had no icon are asked again too.
+        favicons.forgetFailures()
         await Task { [weak self] in
             guard let self else { return }
             var waited: Duration = .zero
