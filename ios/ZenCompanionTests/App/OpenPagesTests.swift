@@ -600,6 +600,81 @@ final class OpenPagesTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(500))
     }
 
+    // MARK: - Pictures
+
+    /// A one-colour picture `width` points wide, at scale 1, so its file
+    /// tells which picture it holds.
+    private func picture(width: CGFloat) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let size = CGSize(width: width, height: width * 2)
+        return UIGraphicsImageRenderer(size: size, format: format).image { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+    }
+
+    private func storedWidth(_ file: URL) -> CGFloat? {
+        (try? Data(contentsOf: file)).flatMap(UIImage.init(data:))?.size.width
+    }
+
+    /// The picture goes to disk off the main actor. The page counts it as
+    /// stored only once the write is done, so it never lets go of a picture
+    /// the disk cannot give back yet.
+    func testAKeptPagesPictureReachesTheDisk() async throws {
+        let directory = tempDirectory()
+        let pages = store(directory: directory)
+        let page = pages.open(url: a, title: "A")
+        page.shot = picture(width: 30)
+
+        pages.saveStayingPages()
+        pages.shotFiles.waitUntilDone()
+
+        XCTAssertEqual(storedWidth(directory.appendingPathComponent("\(page.id).jpg")), 30)
+        // The main actor hears of it next.
+        for _ in 0..<100 where !page.shotStored {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(page.shotStored)
+    }
+
+    /// A page closed while its picture still waits to be written leaves no
+    /// picture behind: the write must not bring the file back.
+    func testAPageClosedWhileItsPictureIsWrittenLeavesNoFile() {
+        let directory = tempDirectory()
+        let pages = store(directory: directory)
+        let page = pages.open(url: a, title: "A")
+        page.shot = picture(width: 30)
+        // A large picture ahead of it keeps this page's write waiting until
+        // after the close.
+        pages.shotFiles.write(picture(width: 2_000), to: directory.appendingPathComponent("busy.jpg")) { _ in }
+        pages.saveStayingPages()
+
+        pages.close(page.id)
+        pages.shotFiles.waitUntilDone()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("\(page.id).jpg").path))
+    }
+
+    /// Writes land in the order asked for: an older picture never ends up over
+    /// a newer one, and a removal is not undone by a write asked for before it.
+    func testPictureWritesLandInTheOrderAskedFor() throws {
+        let directory = tempDirectory()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("page.jpg")
+        let files = ShotFiles()
+
+        files.write(picture(width: 2_000), to: file) { _ in }
+        files.write(picture(width: 40), to: file) { _ in }
+        files.waitUntilDone()
+        XCTAssertEqual(storedWidth(file), 40, "The newer picture stays")
+
+        files.write(picture(width: 2_000), to: file) { _ in }
+        files.remove(file)
+        files.waitUntilDone()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "The removal comes last")
+    }
+
     // MARK: - Saving while the browser stays up
 
     func testSavingStayingPagesKeepsThePageOnScreenAndSavesIt() {

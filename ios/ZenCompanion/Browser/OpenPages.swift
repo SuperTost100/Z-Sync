@@ -213,6 +213,8 @@ final class OpenPagesStore: MiniBrowserPageHost {
     }
 
     @ObservationIgnored private let directory: URL
+    /// Where the pages' pictures go to disk, off the main actor.
+    @ObservationIgnored let shotFiles = ShotFiles()
     @ObservationIgnored private let preferences: PreferencesStoring
     @ObservationIgnored private let now: () -> Date
     /// Where a page that closes leaves its address for the archive. Injected
@@ -668,6 +670,7 @@ final class OpenPagesStore: MiniBrowserPageHost {
         activeID = nil
         discardPrivateData(of: gone)
         try? FileManager.default.removeItem(at: directory)
+        for page in gone { shotFiles.remove(fileURL(page.id, "jpg")) }
     }
 
     /// Writes a page down for the archive, before it is gone. A private page is
@@ -870,13 +873,12 @@ final class OpenPagesStore: MiniBrowserPageHost {
     // MARK: - Pictures
 
     /// Pictures the page as it looks now. Only the web view is drawn, so the
-    /// bar and menus never end up in it, and it has to be on screen. The page
-    /// keeps a small copy; the full picture comes back for the zoom into the
-    /// overview and is not held on to.
-    @discardableResult
-    func capture(_ page: OpenPage) async -> UIImage? {
+    /// bar and menus never end up in it, and it has to be on screen. WebKit
+    /// draws it out of process at the card's size, so the main actor neither
+    /// shrinks a full-screen picture nor encodes it.
+    func capture(_ page: OpenPage) async {
         guard let webView = page.model.webView, webView.window != nil,
-              webView.bounds.width > 0, webView.bounds.height > 0 else { return nil }
+              webView.bounds.width > 0, webView.bounds.height > 0 else { return }
         // A web view that runs on under the status bar pictures the page
         // from where it starts, as the card shows it.
         let configuration = WKSnapshotConfiguration()
@@ -886,13 +888,14 @@ final class OpenPagesStore: MiniBrowserPageHost {
                 x: 0, y: top, width: webView.bounds.width, height: webView.bounds.height - top
             )
         }
-        guard let image = try? await webView.takeSnapshot(configuration: configuration) else { return nil }
-        let small = Self.shrunk(image)
-        page.shot = small
+        // In points, at the screen's scale: the size the picture used to be
+        // shrunk to, and never wider than the page.
+        configuration.snapshotWidth = NSNumber(value: min(Self.shotWidth, Double(webView.bounds.width)))
+        guard let image = try? await webView.takeSnapshot(configuration: configuration) else { return }
+        page.shot = image
         page.shotStored = false
         // The page may have been closed while the snapshot was on its way.
-        if page.isKept, self.page(page.id) != nil { writeShot(small, of: page) }
-        return image
+        if page.isKept, self.page(page.id) != nil { writeShot(image, of: page) }
     }
 
     /// Takes the picture of every page still on screen again. A card is the
@@ -904,14 +907,6 @@ final class OpenPagesStore: MiniBrowserPageHost {
         for page in pages where page.model.webView != nil {
             guard !Task.isCancelled else { return }
             await capture(page)
-        }
-    }
-
-    private static func shrunk(_ image: UIImage) -> UIImage {
-        guard image.size.width > shotWidth else { return image }
-        let size = CGSize(width: shotWidth, height: image.size.height * shotWidth / image.size.width)
-        return UIGraphicsImageRenderer(size: size).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: size))
         }
     }
 
@@ -942,9 +937,9 @@ final class OpenPagesStore: MiniBrowserPageHost {
 
     /// A card far from the deck's focus lets go of its picture, but only when
     /// the disk can give it back: the page is kept and the picture it holds is
-    /// the one on disk (writes are synchronous here, so a write that failed
-    /// left an older file behind). The page on screen and pages with a web view
-    /// keep theirs.
+    /// the one on disk (`shotStored` turns true only once its own write is
+    /// done, and a write that failed left an older file behind). The page on
+    /// screen and pages with a web view keep theirs.
     func dropShot(of page: OpenPage) {
         guard page.id != activeID, page.model.webView == nil, page.isKept else { return }
         if page.shot != nil {
@@ -958,12 +953,15 @@ final class OpenPagesStore: MiniBrowserPageHost {
     private static let shotWidth = 240.0
 
     private func writeShot(_ image: UIImage, of page: OpenPage) {
-        guard let data = image.jpegData(compressionQuality: 0.72) else { return }
         ensureDirectory()
-        // On the main actor, like the removal: a write still under way could
-        // otherwise bring back the file of a page that just went. A failed
-        // write leaves the older file, so the page keeps the newer picture.
-        page.shotStored = (try? data.write(to: fileURL(page.id, "jpg"), options: .atomic)) != nil
+        // Encoded and written off the main actor, in the order asked for (see
+        // `ShotFiles`). A failed write leaves the older file, so the page
+        // keeps the newer picture.
+        shotFiles.write(image, to: fileURL(page.id, "jpg")) { written in
+            // A newer picture took its place meanwhile: its own write says.
+            guard page.shot === image else { return }
+            page.shotStored = written
+        }
     }
 
     // MARK: - History
@@ -1025,6 +1023,9 @@ final class OpenPagesStore: MiniBrowserPageHost {
     private func removeFiles(of page: OpenPage) {
         try? FileManager.default.removeItem(at: fileURL(page.id, "jpg"))
         try? FileManager.default.removeItem(at: fileURL(page.id, "state"))
+        // Once more after the picture writes asked for before this: one still
+        // under way would bring the file back.
+        shotFiles.remove(fileURL(page.id, "jpg"))
     }
 
     /// Never in a device backup: the pages are local by promise.
@@ -1089,5 +1090,32 @@ final class OpenPagesStore: MiniBrowserPageHost {
         // has nothing to reopen and goes.
         let saved = (try? JSONDecoder().decode([SavedPage].self, from: data)) ?? []
         return saved.filter { $0.url != nil }
+    }
+}
+
+/// Writes the pages' pictures off the main actor, one at a time and in the
+/// order asked for: an older picture never lands over a newer one, and a
+/// removal lands after every write asked for before it, so a write still under
+/// way never brings back the file of a page that went.
+final class ShotFiles: Sendable {
+    private let queue = DispatchQueue(label: "de.kjell.zencompanion.page-pictures", qos: .utility)
+
+    /// Encodes `image` as JPEG into `url`. `done` runs on the main actor with
+    /// whether the file now holds this picture.
+    func write(_ image: UIImage, to url: URL, done: @escaping @MainActor @Sendable (Bool) -> Void) {
+        queue.async {
+            let written = image.jpegData(compressionQuality: 0.72)
+                .map { (try? $0.write(to: url, options: .atomic)) != nil } ?? false
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(written) } }
+        }
+    }
+
+    func remove(_ url: URL) {
+        queue.async { try? FileManager.default.removeItem(at: url) }
+    }
+
+    /// Returns once every write and removal asked for so far is done.
+    func waitUntilDone() {
+        queue.sync {}
     }
 }
