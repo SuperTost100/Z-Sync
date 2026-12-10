@@ -92,16 +92,22 @@ object BookmarksSyncService {
         return AccountStore.withStorageRead(context, reusingKeys = false) { storage ->
             val times = storage.times?.only(treeCollections)
             times?.let { treeReadAt(it, generation, signIn) }
-                ?: storage.read { client -> fetchTree(client, context, generation, account, times) }
+                ?: storage.read { client -> fetchTree(client, context, generation, account, times, signIn) }
         }
     }
 
+    /**
+     * [readAt] and [readAtSignIn] are what `GET /info/collections` reported
+     * before this read and the sign-in it started under. Given both, the
+     * published tree is marked for [fetchTreeIfChanged].
+     */
     suspend fun fetchTree(
         client: SyncClient,
         context: Context? = null,
         capturedGeneration: Long? = null,
         capturedAccount: String? = null,
         readAt: SyncCollectionTimes? = null,
+        readAtSignIn: Int? = null,
     ): List<BookmarkNode> =
         withContext(Dispatchers.IO) {
             // Captured before the network: a sign-out clears the cache while this
@@ -120,11 +126,18 @@ object BookmarksSyncService {
                 runCatching { client.decryptRecord(COLLECTION, record) }.getOrNull()
             }
             val tree = ZenBookmarksTree.build(cleartexts)
+            // A tree missing a record that failed to decrypt is published
+            // unmarked, so the next check reads again.
+            val mark = if (readAt != null && readAtSignIn != null && !client.hadIncompleteRead) {
+                CheckedRead(tree, generation, readAtSignIn, readAt)
+            } else {
+                null
+            }
             if (context != null) {
                 beforeCachePublish?.invoke()
                 // The version the read observed decides which overlapping read
                 // owns the cache (see `supersedesCache`).
-                cache(context, tree, generation, account, readId, cacheVersion(read.lastModified), readAt)
+                cache(context, tree, generation, account, readId, cacheVersion(read.lastModified), mark)
                 afterCachePublish?.invoke()
             }
             tree
@@ -575,7 +588,7 @@ object BookmarksSyncService {
         account: String?,
         readId: Long,
         version: Double?,
-        readAt: SyncCollectionTimes?,
+        mark: CheckedRead?,
     ) {
         synchronized(cacheLock) {
             if (generation != cacheGeneration.get()) return
@@ -596,7 +609,7 @@ object BookmarksSyncService {
             if (!written) return
             cachedReadId.set(readId)
             cachedVersion = version
-            checkedRead = readAt?.let { CheckedRead(tree, generation, AccountStore.currentGeneration, it) }
+            checkedRead = mark
         }
     }
 }

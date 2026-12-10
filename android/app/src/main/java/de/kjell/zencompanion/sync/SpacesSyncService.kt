@@ -563,7 +563,14 @@ object SpacesSyncService {
         val snapshot = AccountStore.withStorageRead(context, reusingKeys = true) { storage ->
             val times = storage.times?.only(snapshotCollections)
             val cached = times?.let { SnapshotCache.snapshotReadAt(it, started) }
-            cached ?: storage.read { loadSnapshot(client = it) }.also { fetched = it to times }
+            cached ?: storage.read { client ->
+                loadSnapshot(client = client).also { fresh ->
+                    // A read that lost a request or a record (the prefs read
+                    // falls back to defaults) is cached unmarked, so the next
+                    // check reads again.
+                    fetched = fresh to times?.takeUnless { client.hadIncompleteRead }
+                }
+            }
         }
         // A sign-out during the fetch already deleted the cache; don't refill it.
         if (!AccountStore.isCurrent(started)) throw SyncError.NotSignedIn

@@ -111,6 +111,16 @@ class SyncClient internal constructor(
     var hadDecryptFailure = false
         private set
 
+    /**
+     * True once a read on this client lost data: a [getRecords] request
+     * failed or stopped before the last page, or a record could not be
+     * decrypted or parsed. A caller that skips such a loss must not treat its
+     * result as a full copy of the server.
+     */
+    @Volatile
+    var hadIncompleteRead = false
+        private set
+
     fun infoCollections(): Map<String, Double> {
         val obj = requestJSONObject(method = "GET", path = "/info/collections")
         val out = linkedMapOf<String, Double>()
@@ -136,18 +146,30 @@ class SyncClient internal constructor(
         val records = mutableListOf<JSONObject>()
         var offset: String? = null
         var pages = 0
-        while (pages < 50) {
-            var path = "/storage/$collection?full=1&limit=2500"
-            if (!offset.isNullOrEmpty()) {
-                path += "&offset=" + encodeUnreserved(offset)
+        // True once the server says there is nothing more to read.
+        var complete = false
+        try {
+            while (pages < 50) {
+                var path = "/storage/$collection?full=1&limit=2500"
+                if (!offset.isNullOrEmpty()) {
+                    path += "&offset=" + encodeUnreserved(offset)
+                }
+                val result = requestPage(path)
+                records += result.page
+                pages++
+                if (result.nextOffset.isNullOrEmpty()) {
+                    complete = true
+                    break
+                }
+                // Stop unless the server signals a next page AND delivered content.
+                if (result.page.isEmpty() || result.nextOffset == offset) break
+                offset = result.nextOffset
             }
-            val result = requestPage(path)
-            records += result.page
-            pages++
-            // Stop unless the server signals a next page AND delivered content.
-            if (result.nextOffset.isNullOrEmpty() || result.page.isEmpty() || result.nextOffset == offset) break
-            offset = result.nextOffset
+        } catch (e: Exception) {
+            hadIncompleteRead = true
+            throw e
         }
+        if (!complete) hadIncompleteRead = true
         return records
     }
 
@@ -237,9 +259,15 @@ class SyncClient internal constructor(
             SyncCrypto.decryptBSO(payloadJSON = payload, keys = keys(collection))
         } catch (e: Exception) {
             hadDecryptFailure = true
+            hadIncompleteRead = true
             throw e
         }
-        return JSONObject(String(data, Charsets.UTF_8))
+        return try {
+            JSONObject(String(data, Charsets.UTF_8))
+        } catch (e: Exception) {
+            hadIncompleteRead = true
+            throw e
+        }
     }
 
     fun putRecord(collection: String, id: String, obj: JSONObject) {

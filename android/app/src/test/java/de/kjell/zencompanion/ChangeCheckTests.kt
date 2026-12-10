@@ -10,6 +10,7 @@ import de.kjell.zencompanion.sync.SyncHttpRequest
 import de.kjell.zencompanion.sync.SyncHttpResponse
 import de.kjell.zencompanion.sync.SyncHttpTransport
 import de.kjell.zencompanion.sync.SyncSafety
+import de.kjell.zencompanion.sync.ZenSpaces
 import java.net.URLDecoder
 import java.util.Base64
 import java.util.Locale
@@ -239,6 +240,50 @@ class ChangeCheckTests {
         }
     }
 
+    /**
+     * The times are taken before the read: a change that lands while the
+     * spaces are being read moves the time past the mark, so the next check
+     * reads again instead of keeping the older snapshot.
+     */
+    @Test
+    fun quietRefreshReadsAgainWhenTheServerChangedDuringTheRead() = runBlocking<Unit> {
+        val server = install()
+        server.afterSpacesRead = { server.seedSpace("Moved on", keys) }
+
+        val first = quietRefresh()
+        assertEquals("the read saw the server before the change", "Space", first.spaces.first().name)
+        server.clearLog()
+
+        val second = quietRefresh()
+
+        assertTrue("/storage/spaces" in server.storagePaths)
+        assertEquals("Moved on", second.spaces.first().name)
+    }
+
+    /**
+     * A failed prefs read falls back to the default prefs. That snapshot must
+     * not be kept by the check: the next quiet refresh reads again and shows
+     * the synced prefs.
+     */
+    @Test
+    fun quietRefreshReadsAgainAfterAFailedPrefsRead() = runBlocking<Unit> {
+        val server = install()
+        server.failNextRead("/storage/prefs", 500)
+
+        val degraded = quietRefresh()
+        assertEquals(
+            "the prefs read failed",
+            ZenSpaces.NormalTabsCapability.ABSENT,
+            degraded.normalTabsCapability,
+        )
+        server.clearLog()
+
+        val healed = quietRefresh()
+
+        assertTrue("/storage/prefs" in server.storagePaths)
+        assertEquals(ZenSpaces.NormalTabsCapability.ENABLED, healed.normalTabsCapability)
+    }
+
     /** Records that fail to decrypt with the kept keys drop them: the read runs again with fresh `crypto/keys`. */
     @Test
     fun quietRefreshFetchesTheKeysAgainAfterADecryptFailure() = runBlocking<Unit> {
@@ -328,6 +373,26 @@ class ChangeCheckTests {
         assertTrue("clearing the cache drops the mark", "/storage/bookmarks" in server.storagePaths)
     }
 
+    /** A bookmark that fails to decrypt is left out of the tree, and that tree is not kept by the check. */
+    @Test
+    fun bookmarksCheckReadsAgainAfterARecordFailedToDecrypt() = runBlocking<Unit> {
+        val server = install()
+        server.seedBookmarks(listOf("b1"), keys)
+        val otherKeys = SyncCrypto.KeyBundle(ByteArray(32) { 0x55 }, ByteArray(32) { 0x66 })
+        server.seed(
+            "bookmarks",
+            "broken",
+            JSONObject().put("id", "broken").put("type", "bookmark").put("parentid", "mobile"),
+            otherKeys,
+        )
+
+        BookmarksSyncService.fetchTreeIfChanged(context)
+        server.clearLog()
+        BookmarksSyncService.fetchTreeIfChanged(context)
+
+        assertTrue("/storage/bookmarks" in server.storagePaths)
+    }
+
     private fun List<BookmarkNode>.anyUrl(url: String): Boolean =
         any { it.url == url || it.children.anyUrl(url) }
 }
@@ -350,6 +415,11 @@ internal class ChangeCheckServer(
     private val log = mutableListOf<Pair<String, Int>>()
     private var infoAnswer: Pair<Int, String>? = null
     private val hiddenFromInfo = mutableSetOf<String>()
+    private val failNextRead = mutableMapOf<String, Int>()
+
+    /** Runs once, right after the server answered `GET /storage/spaces`, outside its lock. */
+    @Volatile
+    var afterSpacesRead: (() -> Unit)? = null
 
     init {
         setKeys(keys, bumpTime = true)
@@ -372,6 +442,11 @@ internal class ChangeCheckServer(
 
     fun answerInfo(status: Int, body: String) {
         synchronized(this) { infoAnswer = status to body }
+    }
+
+    /** The next GET of [path] (a storage path like `/storage/prefs`) answers [status] with no body. */
+    fun failNextRead(path: String, status: Int) {
+        synchronized(this) { failNextRead[path] = status }
     }
 
     fun hideFromInfo(collection: String) {
@@ -465,12 +540,19 @@ internal class ChangeCheckServer(
 
     override fun execute(request: SyncHttpRequest): SyncHttpResponse {
         if (request.url.host != "sync.example.com") return auth.execute(request)
-        return synchronized(this) {
-            val path = request.url.path.removePrefix("/1.0/sync/1.5")
-            val response = answer(request, path)
+        val path = request.url.path.removePrefix("/1.0/sync/1.5")
+        val response = synchronized(this) {
+            val failure = failNextRead.takeIf { request.method == "GET" }?.remove(path)
+            val response = failure?.let { SyncHttpResponse(it, emptyMap(), ByteArray(0)) } ?: answer(request, path)
             log += path to response.body.size
             response
         }
+        if (request.method == "GET" && path == "/storage/spaces") {
+            val hook = afterSpacesRead
+            afterSpacesRead = null
+            hook?.invoke()
+        }
+        return response
     }
 
     /** Called with the lock held. */
