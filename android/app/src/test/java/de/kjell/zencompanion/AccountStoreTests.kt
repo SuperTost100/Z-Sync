@@ -16,6 +16,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 /**
  * Pure-JVM tests (no Robolectric): AccountStore's persisted stores are
@@ -209,18 +214,119 @@ class AccountStoreTests {
             // Expected: demo accounts never hit the network.
         }
     }
+
+    // MARK: - The warm-up at app start
+
+    /** Holds the next call of a fake store until [release] is counted down. */
+    private class Hold {
+        val reached = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        private val first = AtomicBoolean(true)
+
+        fun once() {
+            if (!first.getAndSet(false)) return
+            reached.countDown()
+            release.await(5, TimeUnit.SECONDS)
+        }
+    }
+
+    private fun loadOnAnotherThread(result: AtomicReference<AccountStore.AccountSnapshot?>): Thread =
+        thread { result.set(AccountStore.load(context)) }
+
+    @Test
+    fun aLoadDuringTheWarmUpWaitsForItsAnswer() {
+        AccountStore.save(context, snapshot())
+        AccountStore.resetForTests()
+        val hold = Hold()
+        secure.onRead = hold::once
+
+        val warmUp = AccountStore.warmUp(context)
+        assertTrue(hold.reached.await(5, TimeUnit.SECONDS))
+        val loaded = AtomicReference<AccountStore.AccountSnapshot?>()
+        val reader = loadOnAnotherThread(loaded)
+        reader.join(300)
+
+        // Still waiting: it does not read the store a second time on its own.
+        assertTrue(reader.isAlive)
+        hold.release.countDown()
+        reader.join(5_000)
+        warmUp.join(5_000)
+        assertFalse(reader.isAlive)
+        assertEquals("u1", loaded.get()?.uid)
+        assertEquals(1, secure.readCount)
+    }
+
+    @Test
+    fun theLegacyImportRunsOnceWhenTheWarmUpAndTheScreenMeet() {
+        val snap = snapshot()
+        legacy.values["fxa"] = snap.toJSON().toString()
+        val hold = Hold()
+        secure.onWrite = hold::once
+
+        val warmUp = AccountStore.warmUp(context)
+        assertTrue(hold.reached.await(5, TimeUnit.SECONDS))
+        val loaded = AtomicReference<AccountStore.AccountSnapshot?>()
+        val reader = loadOnAnotherThread(loaded)
+        reader.join(300)
+        hold.release.countDown()
+        reader.join(5_000)
+        warmUp.join(5_000)
+
+        // The screen gets the imported account, not "signed out" from a
+        // legacy file the warm-up had already deleted.
+        assertEquals(snap.uid, loaded.get()?.uid)
+        assertEquals(1, secure.writeCount)
+        assertEquals(1, legacy.deleteCount)
+        assertTrue(legacy.values.isEmpty())
+    }
+
+    @Test
+    fun aSignOutDuringTheWarmUpStaysSignedOut() {
+        AccountStore.save(context, snapshot())
+        AccountStore.resetForTests()
+        val hold = Hold()
+        secure.onRead = hold::once
+
+        val warmUp = AccountStore.warmUp(context)
+        assertTrue(hold.reached.await(5, TimeUnit.SECONDS))
+        // The warm-up has the account in hand when the sign-out lands.
+        AccountStore.clear(context)
+        hold.release.countDown()
+        warmUp.join(5_000)
+
+        assertNull(AccountStore.load(context))
+        assertFalse(AccountStore.isSignedIn(context))
+    }
+
+    @Test
+    fun aWarmUpOfNoAccountReadsAsSignedOut() {
+        AccountStore.warmUp(context).join(5_000)
+
+        assertNull(AccountStore.load(context))
+        assertFalse(AccountStore.isSignedIn(context))
+    }
 }
 
 private class FakeAccountPrefsStore : AccountStore.AccountPrefsStore {
-    val values = mutableMapOf<String, String>()
-    var writeCount = 0
+    val values = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile var readCount = 0
+    @Volatile var writeCount = 0
     var removeCount = 0
     var failWrites = false
+    /** Runs in every read (after the value is taken) and every write, so a test can hold one there. */
+    @Volatile var onRead: () -> Unit = {}
+    @Volatile var onWrite: () -> Unit = {}
 
-    override fun read(key: String): String? = values[key]
+    override fun read(key: String): String? {
+        readCount++
+        val value = values[key]
+        onRead()
+        return value
+    }
 
     override fun write(key: String, value: String): Boolean {
         writeCount++
+        onWrite()
         if (failWrites) return false
         values[key] = value
         return true
@@ -233,9 +339,9 @@ private class FakeAccountPrefsStore : AccountStore.AccountPrefsStore {
 }
 
 private class FakeLegacyPlainStore : AccountStore.LegacyPlainStore {
-    val values = mutableMapOf<String, String>()
-    var readCount = 0
-    var deleteCount = 0
+    val values = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile var readCount = 0
+    @Volatile var deleteCount = 0
 
     override fun read(key: String): String? {
         readCount++

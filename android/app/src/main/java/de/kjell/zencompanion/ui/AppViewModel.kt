@@ -407,7 +407,9 @@ class AppViewModel(
     internal val sendTabProvider: SendTabProvider = SendTabProviders.create(appContext),
 ) : ViewModel() {
     // Loaded synchronously at creation so the first composed frame already
-    // shows the right screen — no sign-in flash on cold start.
+    // shows the right screen — no sign-in flash on cold start. The app's
+    // start has been opening the store in the background since
+    // `ZenCompanionApp.onCreate`, so this waits only for what is left.
     private val _session = MutableStateFlow<AccountStore.AccountSnapshot?>(AccountStore.load(appContext))
     val session: StateFlow<AccountStore.AccountSnapshot?> = _session
 
