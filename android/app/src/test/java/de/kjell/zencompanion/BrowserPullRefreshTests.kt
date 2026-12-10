@@ -4,9 +4,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import de.kjell.zencompanion.ui.screens.BarScrollDecision
 import de.kjell.zencompanion.ui.screens.PAGE_COLOR_SCRIPT
+import de.kjell.zencompanion.ui.screens.SCROLL_COLOR_MAX_WAIT_MS
+import de.kjell.zencompanion.ui.screens.SCROLL_COLOR_SETTLE_MS
 import de.kjell.zencompanion.ui.screens.barScrollStep
 import de.kjell.zencompanion.ui.screens.childCanScrollUp
 import de.kjell.zencompanion.ui.screens.pullRefreshTint
+import de.kjell.zencompanion.ui.screens.scrollColorReadDelay
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -116,5 +119,73 @@ class MiniBrowserBarTests {
     fun pageColorScriptIgnoresTheThemeColorTag() {
         assertFalse(PAGE_COLOR_SCRIPT.contains("theme-color"))
         assertTrue(PAGE_COLOR_SCRIPT.contains("elementFromPoint"))
+    }
+
+    @Test
+    fun aScrollColorReadWaitsForThePageToPause() {
+        // Still scrolling, well inside the longest wait: wait out the pause.
+        assertEquals(SCROLL_COLOR_SETTLE_MS, scrollColorReadDelay(now = 100, firstScrollAt = 0, lastScrollAt = 100))
+        // Quiet for the whole pause: due now.
+        assertEquals(0L, scrollColorReadDelay(now = 250, firstScrollAt = 0, lastScrollAt = 100))
+        // Unbroken scrolling: due once the longest wait has passed.
+        assertEquals(20L, scrollColorReadDelay(now = 480, firstScrollAt = 0, lastScrollAt = 470))
+        assertEquals(0L, scrollColorReadDelay(now = 500, firstScrollAt = 0, lastScrollAt = 496))
+    }
+
+    /** The colour reads a scroll gets, at the times the screen runs them; [delay] is the old fixed 250 ms when null. */
+    private fun colorReads(scrollEvents: List<Long>, delay: ((Long, Long, Long) -> Long)?): List<Long> {
+        val reads = mutableListOf<Long>()
+        var pendingAt: Long? = null
+        var first = 0L
+        var last = 0L
+        fun runTimersUntil(time: Long) {
+            while (true) {
+                val at = pendingAt ?: return
+                if (at > time) return
+                val wait = delay?.invoke(at, first, last) ?: 0L
+                if (wait > 0) {
+                    pendingAt = at + wait
+                } else {
+                    pendingAt = null
+                    reads += at
+                }
+            }
+        }
+        for (event in scrollEvents) {
+            runTimersUntil(event)
+            last = event
+            if (pendingAt == null) {
+                first = event
+                pendingAt = event + (if (delay == null) 250L else SCROLL_COLOR_SETTLE_MS)
+            }
+        }
+        runTimersUntil(Long.MAX_VALUE)
+        return reads
+    }
+
+    @Test
+    fun aLongScrollReadsTheColourHalfAsOftenAndStillAfterItStops() {
+        // Two seconds of scrolling at 60 frames a second.
+        val events = (0L until 2_000L step 16L).toList()
+        val before = colorReads(events, delay = null)
+        val after = colorReads(events, delay = ::scrollColorReadDelay)
+        assertEquals(8, before.size)
+        assertEquals(4, after.size)
+        // A header scrolling away still changes the bar within the longest wait.
+        var previous = events.first()
+        for (read in after) {
+            assertTrue(read - previous <= SCROLL_COLOR_MAX_WAIT_MS + 16)
+            previous = read
+        }
+        // The page at rest is read after its last move, as before.
+        assertTrue(after.last() > events.last())
+        assertTrue(after.last() - events.last() <= SCROLL_COLOR_SETTLE_MS)
+    }
+
+    @Test
+    fun aFlickIsReadOncePromptlyAfterItStops() {
+        val events = (0L..288L step 16L).toList()
+        val after = colorReads(events, delay = ::scrollColorReadDelay)
+        assertEquals(listOf(288L + SCROLL_COLOR_SETTLE_MS), after)
     }
 }
