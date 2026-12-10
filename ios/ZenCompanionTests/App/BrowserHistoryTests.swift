@@ -256,4 +256,149 @@ final class BrowserHistoryTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         XCTAssertTrue(makeStore(file: file).visits.isEmpty)
     }
+
+    func testCleaningInOnePassGivesTheListTheOldWayGave() {
+        XCTAssertNil(BrowserHistoryStore.cleanedHistory([]))
+        for seed in 0..<50 {
+            var random = SeededRandom(seed: UInt64(seed))
+            let stored = storedHistory(&random, count: seed * 20)
+            XCTAssertEqual(BrowserHistoryStore.cleanedHistory(stored), cleanedTheOldWay(stored), "seed \(seed)")
+        }
+    }
+
+    func testKeptWordsSuggestWhatSplittingOnEveryKeystrokeDid() throws {
+        let queries = [
+            "", " ", "g", "ex", "EX", "Exa", "github", "GIT HUB", "sign in", "sign python", "café", "CAFÉ",
+            "cafe", "ÉCOLE", "naïve", "über straße", "日本", "https://www.exa", "http://", "www.", "a1",
+            "news rust", "login", "page 3", "example.com/a", "?", "q=rust", "fresh",
+        ]
+        for seed in 0..<10 {
+            var random = SeededRandom(seed: UInt64(seed))
+            let file = makeFile()
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let stored = storedHistory(&random, count: 300)
+            try JSONEncoder().encode(BrowserHistoryStore.cleanedHistory(stored) ?? stored).write(to: file)
+            let store = makeStore(file: file)
+            let current = store.visits.isEmpty ? nil : URL(string: store.visits[Int(random.next() % UInt64(store.visits.count))].url)
+            let compare = { (step: String) in
+                for query in queries {
+                    XCTAssertEqual(
+                        store.suggestions(for: query, excluding: current, limit: 5),
+                        self.suggestedTheOldWay(store.visits, for: query, excluding: current, limit: 5),
+                        "seed \(seed), \(step), \"\(query)\""
+                    )
+                }
+            }
+            compare("loaded")
+            // The kept words must follow every change to the list.
+            if let first = store.visits.first { store.updateTitle("Fresh Café", of: first.url) }
+            store.record(url("https://github.com/new"), title: "GitHub New")
+            store.record(url("https://example.com/a"), title: "Example renamed")
+            if store.visits.count > 5 { store.remove(store.visits[5]) }
+            compare("changed")
+        }
+    }
+
+    func testTheLatestListIsWhatIsSaved() async throws {
+        let file = makeFile()
+        let store = makeStore(file: file)
+        for index in 0..<20 {
+            store.record(url("https://example.com/\(index)"), title: "Page \(index)", at: date(TimeInterval(index)))
+            // Let some of the saves start on their own, so writes overlap.
+            if index % 3 == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        }
+        store.updateTitle("Renamed", of: "https://example.com/4")
+        store.remove(store.visits[2])
+        store.saveNow()
+        XCTAssertEqual(makeStore(file: file).visits, store.visits)
+    }
+
+    /// History as older builds may have stored it: logins, jumps, repeats, pages that are not web pages.
+    private func storedHistory(_ random: inout SeededRandom, count: Int) -> [BrowserVisit] {
+        let hosts = ["example.com", "www.example.com", "github.com", "news.example", "café.example", "日本.example"]
+        let schemes = ["https://", "http://", "HTTPS://", "about:", "data:text/plain,", "blob:https://"]
+        let titles = ["", "Example", "GitHub - Sign in", "Café Crème", "École naïve", "Über Straße", "日本語", "Page 3"]
+        let paths = ["", "/", "/a", "/a/b", "/login?next=rust", "/a#top", "/search?q=rust#r", "/a@b"]
+        return (0..<count).map { _ in
+            let login = random.next() % 6 == 0 ? "reader:secret@" : ""
+            return BrowserVisit(
+                url: schemes.randomElement(using: &random)! + login + hosts.randomElement(using: &random)!
+                    + paths.randomElement(using: &random)!,
+                title: titles.randomElement(using: &random)!,
+                lastVisited: date(TimeInterval(random.next() % 10)),
+                visits: Int(random.next() % 4) + 1
+            )
+        }
+    }
+
+    /// `cleanedHistory` as it was before it kept an index of the addresses it had seen.
+    private func cleanedTheOldWay(_ visits: [BrowserVisit]) -> [BrowserVisit]? {
+        var cleaned: [BrowserVisit] = []
+        for visit in visits {
+            guard let address = BrowserHistoryStore.address(of: URL(string: visit.url)) else { continue }
+            guard let at = cleaned.firstIndex(where: { $0.url == address }) else {
+                cleaned.append(
+                    BrowserVisit(url: address, title: visit.title, lastVisited: visit.lastVisited, visits: visit.visits)
+                )
+                continue
+            }
+            let kept = cleaned[at]
+            let visitIsNewer = visit.lastVisited >= kept.lastVisited
+            let newer = visitIsNewer ? visit : kept
+            let older = visitIsNewer ? kept : visit
+            cleaned[at] = BrowserVisit(
+                url: address,
+                title: newer.title.isEmpty ? older.title : newer.title,
+                lastVisited: newer.lastVisited,
+                visits: kept.visits + visit.visits
+            )
+        }
+        return cleaned == visits ? nil : cleaned
+    }
+
+    /// `suggestions` as it was when it split every page into words on each keystroke.
+    private func suggestedTheOldWay(
+        _ visits: [BrowserVisit], for text: String, excluding current: URL?, limit: Int
+    ) -> [BrowserVisit] {
+        func tokens(_ text: String) -> [String] {
+            text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        }
+        var value = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["https://", "http://", "www."] where value.hasPrefix(prefix) {
+            value.removeFirst(prefix.count)
+        }
+        let typed = tokens(value)
+        guard typed.joined().count >= 2 else { return [] }
+        let open = BrowserHistoryStore.address(of: current)
+        let found = visits
+            .filter { visit in
+                let address = visit.displayAddress.split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
+                let pageWords = tokens(visit.title) + tokens(address)
+                return visit.url != open && typed.allSatisfy { word in pageWords.contains { $0.hasPrefix(word) } }
+            }
+            .enumerated()
+            .map { (visit: $0.element, order: $0.offset, namesSite: $0.element.host.lowercased().hasPrefix(typed[0])) }
+        let ranked = found.sorted { a, b in
+            if a.namesSite != b.namesSite { return a.namesSite }
+            if a.visit.visits != b.visit.visits { return a.visit.visits > b.visit.visits }
+            return a.order < b.order
+        }
+        return ranked.prefix(limit).map(\.visit)
+    }
+}
+
+/// The same numbers for the same seed, so a failing case can be run again.
+private struct SeededRandom: RandomNumberGenerator {
+    private var state: UInt64
+
+    init(seed: UInt64) { state = seed }
+
+    mutating func next() -> UInt64 {
+        // SplitMix64.
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var value = state
+        value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        value = (value ^ (value >> 27)) &* 0x94D0_49BB_1331_11EB
+        return value ^ (value >> 31)
+    }
 }
