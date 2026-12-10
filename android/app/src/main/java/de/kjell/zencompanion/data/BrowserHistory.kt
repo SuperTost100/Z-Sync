@@ -34,6 +34,13 @@ data class BrowserVisit(
     /** The address without its scheme, so two pages of a site can be told apart. */
     val displayAddress: String
         get() = url.substringAfter("://", url).removePrefix("www.").removeSuffix("/")
+
+    /**
+     * The words of the title and the address a suggestion can start with. Split
+     * once per visit and kept in memory, because suggestions run on every
+     * keystroke; a new title makes a new visit, so they never go stale.
+     */
+    internal val pageWords: List<String> by lazy { tokens(title) + tokens(displayAddress.substringBefore('?')) }
 }
 
 internal fun hostOf(url: String): String {
@@ -88,10 +95,13 @@ internal fun withVisit(
  */
 internal fun cleanedHistory(visits: List<BrowserVisit>): List<BrowserVisit>? {
     val cleaned = mutableListOf<BrowserVisit>()
+    // Where each address sits in [cleaned], so a long history is cleaned in one pass.
+    val indexOf = HashMap<String, Int>()
     visits.forEach { visit ->
         val address = historyAddress(visit.url) ?: return@forEach
-        val at = cleaned.indexOfFirst { it.url == address }
-        if (at < 0) {
+        val at = indexOf[address]
+        if (at == null) {
+            indexOf[address] = cleaned.size
             cleaned += visit.copy(url = address)
             return@forEach
         }
@@ -142,10 +152,8 @@ private fun typedWords(text: String): List<String> {
     return tokens(value)
 }
 
-private fun BrowserVisit.isCloseMatch(typed: List<String>): Boolean {
-    val pageWords = tokens(title) + tokens(displayAddress.substringBefore('?'))
-    return typed.all { word -> pageWords.any { it.startsWith(word) } }
-}
+private fun BrowserVisit.isCloseMatch(typed: List<String>): Boolean =
+    typed.all { word -> pageWords.any { it.startsWith(word) } }
 
 /**
  * Up to [limit] pages for the text in the address field, leaving out the page
@@ -202,6 +210,9 @@ object BrowserHistory {
             // cleaned before it is shown, and the file is written again so it no
             // longer holds the logins either.
             val cleaned = cleanedHistory(saved)
+            // Split the words here, off the main thread, so the first keystroke
+            // in the address field does not do it for every page.
+            (cleaned ?: saved).forEach { it.pageWords }
             // Locked, because a merge into an empty list can't tell that list
             // from one a sign-out has just emptied.
             synchronized(loadLock) {

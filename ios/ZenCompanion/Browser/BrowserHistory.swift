@@ -44,6 +44,12 @@ final class BrowserHistoryStore {
     @ObservationIgnored private let saveDelay: Duration
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundObserver: NSObjectProtocol?
+    /// Saves are encoded and written here, off the main thread, one after
+    /// another in the order they were asked for.
+    @ObservationIgnored private let writer = DispatchQueue(label: "BrowserHistoryStore.writer", qos: .utility)
+    /// Each page's words for `suggestions`, with the title they were split
+    /// from, so a keystroke does not split every page again. Memory only.
+    @ObservationIgnored private var keptWords: [String: (title: String, words: [String])] = [:]
 
     init(fileURL: URL = BrowserHistoryStore.defaultFileURL, saveDelay: Duration = .seconds(1)) {
         self.fileURL = fileURL
@@ -65,7 +71,14 @@ final class BrowserHistoryStore {
         }
         if let cleaned {
             // Nothing waits to be saved here: the loaded list is what goes.
-            write(cleaned)
+            Self.write(cleaned, to: fileURL)
+        }
+        // Split the words off the main thread, so the first keystroke in the
+        // address field does not do it for every page.
+        let loaded = visits
+        Task.detached(priority: .utility) { [weak self] in
+            let words = loaded.map { (url: $0.url, title: $0.title, words: BrowserHistoryStore.pageWords(of: $0)) }
+            await self?.keep(words)
         }
     }
 
@@ -89,9 +102,12 @@ final class BrowserHistoryStore {
     /// file loses the logins too.
     nonisolated static func cleanedHistory(_ visits: [BrowserVisit]) -> [BrowserVisit]? {
         var cleaned: [BrowserVisit] = []
+        // Where each address sits in `cleaned`, so a long history is cleaned in one pass.
+        var indexOf: [String: Int] = [:]
         for visit in visits {
             guard let address = address(of: URL(string: visit.url)) else { continue }
-            guard let at = cleaned.firstIndex(where: { $0.url == address }) else {
+            guard let at = indexOf[address] else {
+                indexOf[address] = cleaned.count
                 cleaned.append(
                     BrowserVisit(url: address, title: visit.title, lastVisited: visit.lastVisited, visits: visit.visits)
                 )
@@ -122,6 +138,7 @@ final class BrowserHistoryStore {
         }
         visits.insert(visit, at: 0)
         if visits.count > Self.maxEntries {
+            for dropped in visits[Self.maxEntries...] { keptWords[dropped.url] = nil }
             visits.removeLast(visits.count - Self.maxEntries)
         }
         scheduleSave()
@@ -137,14 +154,17 @@ final class BrowserHistoryStore {
 
     func remove(_ visit: BrowserVisit) {
         visits.removeAll { $0.url == visit.url }
+        keptWords[visit.url] = nil
         scheduleSave()
     }
 
     func removeAll() {
         visits = []
+        keptWords = [:]
         saveTask?.cancel()
         saveTask = nil
-        try? FileManager.default.removeItem(at: fileURL)
+        // On the writer, after any write still in flight, so none brings the file back.
+        writer.sync { [fileURL] in try? FileManager.default.removeItem(at: fileURL) }
     }
 
     /// Every word must appear in the title or the address.
@@ -164,7 +184,7 @@ final class BrowserHistoryStore {
         let open = Self.address(of: current)
         // Worked out once per page: this runs on every keystroke.
         let found = visits
-            .filter { $0.url != open && Self.isCloseMatch($0, typed: typed) }
+            .filter { $0.url != open && Self.isCloseMatch(words(of: $0), typed: typed) }
             .enumerated()
             .map { (visit: $0.element, order: $0.offset, namesSite: $0.element.host.lowercased().hasPrefix(typed[0])) }
         let ranked = found.sorted { a, b in
@@ -175,13 +195,17 @@ final class BrowserHistoryStore {
         return ranked.prefix(limit).map(\.visit)
     }
 
-    /// Writes a waiting save right away. Nothing is waiting after `removeAll`,
-    /// so this cannot bring a removed list back.
+    /// Writes a waiting save right away and returns once it is on disk, so it
+    /// is done before the app is suspended. Nothing is waiting after
+    /// `removeAll`, so this cannot bring a removed list back.
     func saveNow() {
-        guard saveTask != nil else { return }
-        saveTask?.cancel()
-        saveTask = nil
-        write(visits)
+        if saveTask != nil {
+            saveTask?.cancel()
+            saveTask = nil
+            enqueueWrite()
+        }
+        // Also waits for a save that started before this was called.
+        writer.sync {}
     }
 
     private func scheduleSave() {
@@ -191,11 +215,34 @@ final class BrowserHistoryStore {
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled, let self else { return }
             self.saveTask = nil
-            self.write(self.visits)
+            self.enqueueWrite()
         }
     }
 
-    private func write(_ visits: [BrowserVisit]) {
+    /// The list as it is now, written on the writer.
+    private func enqueueWrite() {
+        let visits = visits
+        writer.async { [fileURL] in Self.write(visits, to: fileURL) }
+    }
+
+    private func keep(_ words: [(url: String, title: String, words: [String])]) {
+        // A page split here already, after a change, is newer than this; a
+        // page removed meanwhile stays out.
+        let present = Set(visits.map(\.url))
+        for page in words where keptWords[page.url] == nil && present.contains(page.url) {
+            keptWords[page.url] = (page.title, page.words)
+        }
+    }
+
+    /// The words of a page's title and address, split once and kept until the title changes.
+    private func words(of visit: BrowserVisit) -> [String] {
+        if let kept = keptWords[visit.url], kept.title == visit.title { return kept.words }
+        let words = Self.pageWords(of: visit)
+        keptWords[visit.url] = (visit.title, words)
+        return words
+    }
+
+    private nonisolated static func write(_ visits: [BrowserVisit], to fileURL: URL) {
         guard let data = try? JSONEncoder().encode(visits) else { return }
         try? FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(),
@@ -223,10 +270,13 @@ final class BrowserHistoryStore {
         text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
     }
 
-    private nonisolated static func isCloseMatch(_ visit: BrowserVisit, typed: [String]) -> Bool {
+    private nonisolated static func pageWords(of visit: BrowserVisit) -> [String] {
         let address = visit.displayAddress.split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
-        let pageWords = tokens(in: visit.title) + tokens(in: address)
-        return typed.allSatisfy { word in pageWords.contains { $0.hasPrefix(word) } }
+        return tokens(in: visit.title) + tokens(in: address)
+    }
+
+    private nonisolated static func isCloseMatch(_ pageWords: [String], typed: [String]) -> Bool {
+        typed.allSatisfy { word in pageWords.contains { $0.hasPrefix(word) } }
     }
 
     private nonisolated static func words(in text: String) -> [String] {
