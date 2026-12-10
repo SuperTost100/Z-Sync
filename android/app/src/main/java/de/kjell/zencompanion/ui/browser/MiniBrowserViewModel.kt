@@ -1151,8 +1151,12 @@ class MiniBrowserViewModel(
         _state.update { it.copy(findQuery = query) }
     }
 
-    fun setFindProgress(progress: String?) {
-        _state.update { it.copy(findProgress = progress) }
+    /**
+     * The web view's answer: [activeOrdinal] counts from zero, the bar's
+     * counter from one, so the first highlighted match reads "1/N".
+     */
+    fun setFindResult(activeOrdinal: Int, total: Int) {
+        _state.update { it.copy(findProgress = findProgress(activeOrdinal, total)) }
     }
 
     // MARK: - Reader
@@ -1209,3 +1213,7 @@ class MiniBrowserViewModel(
         }
     }
 }
+
+/** The find bar's counter: the highlighted match, counted from one, of all of them. */
+internal fun findProgress(activeOrdinal: Int, total: Int): String? =
+    if (total > 0) "${activeOrdinal + 1}/$total" else null

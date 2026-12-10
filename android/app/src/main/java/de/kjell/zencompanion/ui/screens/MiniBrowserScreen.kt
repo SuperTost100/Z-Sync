@@ -2844,7 +2844,7 @@ private fun BrowserPageScreen(
         if (!state.findVisible) return@LaunchedEffect
         if (state.findQuery.isEmpty()) {
             webView?.clearMatches()
-            viewModel.setFindProgress(null)
+            viewModel.setFindResult(0, 0)
         } else {
             webView?.findAllAsync(state.findQuery)
         }
@@ -3115,9 +3115,7 @@ private fun PageStack(
                         onScrollChange = { scrollY, userDriven ->
                             if (session === currentActive) onActiveScroll(scrollY, userDriven)
                         },
-                        onFindResult = { current, total ->
-                            viewModel.setFindProgress(if (total > 0) "$current/$total" else null)
-                        },
+                        onFindResult = viewModel::setFindResult,
                         blocker = session.blocker,
                         consentBundle = consentBundle,
                         blockingSettings = blockingSettings,

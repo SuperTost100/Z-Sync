@@ -980,6 +980,20 @@ class MiniBrowserViewModelTests {
     }
 
     @Test
+    fun theFindCounterCountsTheHighlightedMatchFromOne() = runTest(mainDispatcherRule.testDispatcher) {
+        val vm = newViewModel()
+        vm.openFind()
+
+        // WebView's FindListener numbers the active match from zero.
+        vm.setFindResult(0, 2)
+        assertEquals("1/2", vm.state.value.findProgress)
+        vm.setFindResult(1, 2)
+        assertEquals("2/2", vm.state.value.findProgress)
+        vm.setFindResult(0, 0)
+        assertNull(vm.state.value.findProgress)
+    }
+
+    @Test
     fun aReaderAnswerForThePageOnScreenOpensTheReader() = runTest(mainDispatcherRule.testDispatcher) {
         val vm = newViewModel()
         val payload = CompletableDeferred<String?>()
