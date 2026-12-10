@@ -918,7 +918,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Check the address for a typo, or search for it instead."
+            "value": "Check the address for a typo."
           }
         }
       }
