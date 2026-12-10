@@ -331,6 +331,73 @@ struct ReaderArticle: Equatable {
     let site: String
     let byline: String
     let blocks: [ReaderBlock]
+
+    /// The blocks the reader shows: a leading heading that just repeats the
+    /// title is dropped, so the title is not printed twice.
+    var shownBlocks: [ReaderBlock] {
+        var items = blocks[...]
+        while let first = items.first, first.kind == "h1" || first.kind == "h2" {
+            guard first.text.caseInsensitiveCompare(title) == .orderedSame else { break }
+            items.removeFirst()
+        }
+        return Array(items)
+    }
+}
+
+/// The find bar while the reader is up. The reader covers the page, so the
+/// web view's own find would count and highlight text nobody sees: the bar
+/// searches what the reader shows instead.
+struct ReaderFind: Equatable {
+    /// One match: the text it is in (see `texts(of:)`) and where, in UTF-16.
+    struct Match: Equatable {
+        let text: Int
+        let range: NSRange
+    }
+
+    /// How many of `texts(of:)` the reader's header holds, before the blocks.
+    static let headerTexts = 3
+
+    private(set) var matches: [Match] = []
+    /// The highlighted match, an index into `matches`.
+    private(set) var active = 0
+
+    var activeMatch: Match? { matches.indices.contains(active) ? matches[active] : nil }
+
+    /// The reader's text in the order it shows it: the line above the title,
+    /// the title, the byline, then the blocks. An empty one is not shown and
+    /// finds nothing.
+    static func texts(of article: ReaderArticle) -> [String] {
+        [article.site.isEmpty ? article.title : article.site, article.title, article.byline]
+            + article.shownBlocks.map(\.text)
+    }
+
+    init() {}
+
+    /// Every match of `query`, ignoring case, the way the page's own find
+    /// counts them.
+    init(query: String, in article: ReaderArticle) {
+        guard !query.isEmpty else { return }
+        for (index, text) in Self.texts(of: article).enumerated() {
+            let string = text as NSString
+            var from = 0
+            while from < string.length {
+                let found = string.range(
+                    of: query,
+                    options: .caseInsensitive,
+                    range: NSRange(location: from, length: string.length - from)
+                )
+                guard found.location != NSNotFound, found.length > 0 else { break }
+                matches.append(Match(text: index, range: found))
+                from = found.location + found.length
+            }
+        }
+    }
+
+    /// The next or the previous match, round from the last to the first.
+    mutating func step(forward: Bool) {
+        guard !matches.isEmpty else { return }
+        active = (active + (forward ? 1 : matches.count - 1)) % matches.count
+    }
 }
 
 /// Finds the article on a page and returns it as text. The script runs inside
@@ -635,6 +702,11 @@ final class MiniBrowserModel {
     /// Reading view: the article lifted out of the page, or nil for the page
     /// itself. The script below finds it; a page without an article returns nil.
     private(set) var readerArticle: ReaderArticle?
+    /// The find bar's matches in the reader, from the moment the bar opens
+    /// over the reader until it closes. Nil while the bar searches the page.
+    private(set) var readerFind: ReaderFind?
+    /// The system find bar the reader view hosts, while the reader is up.
+    @ObservationIgnored weak var readerFindInteraction: UIFindInteraction?
     /// A reader extraction is in flight (the row shows a spinner).
     private(set) var readerLoading = false
     /// Bumped when the reader closes or the page moves on, so an answer for a
@@ -1110,6 +1182,7 @@ final class MiniBrowserModel {
         estimatedProgress = 0
         // The questions went with the page; dropping them answers WebKit.
         dialogs = []
+        endReaderFind()
         findBarShown = false
         translation.findInPageClosed()
         sleptWithBackHistory = canGoBack
@@ -1654,6 +1727,7 @@ final class MiniBrowserModel {
     }
 
     func closeReader() {
+        endReaderFind()
         readerRequest += 1
         readerLoading = false
         withAnimation(.easeInOut(duration: 0.2)) {
@@ -1904,6 +1978,13 @@ final class MiniBrowserModel {
     /// System find bar. The page menu closes so the two bars do not stack.
     func presentFindOnPage() {
         collapseMenu()
+        // The reader covers the page: the bar searches the reader's text.
+        if readerArticle != nil, let interaction = readerFindInteraction {
+            readerFind = ReaderFind()
+            interaction.presentFindNavigator(showingReplace: false)
+            findBarShown = true
+            return
+        }
         guard let webView else { return }
         webView.isFindInteractionEnabled = true
         webView.findInteraction?.presentFindNavigator(showingReplace: false)
@@ -1920,6 +2001,33 @@ final class MiniBrowserModel {
         // The find bar and the pull-to-refresh control share the top of the
         // page; the control waits until the bar is gone.
         miniWebView.findNavigatorDidPresent()
+    }
+
+    /// The find bar's query, while it is up over the reader.
+    func findInReader(_ query: String) {
+        guard readerFind != nil, let readerArticle else { return }
+        readerFind = ReaderFind(query: query, in: readerArticle)
+        readerFindInteraction?.updateResultCount()
+    }
+
+    /// The find bar's arrows, while it is up over the reader.
+    func stepReaderFind(forward: Bool) {
+        readerFind?.step(forward: forward)
+        readerFindInteraction?.updateResultCount()
+    }
+
+    /// The find bar over the reader is gone.
+    func readerFindDidEnd() {
+        guard readerFind != nil else { return }
+        readerFind = nil
+        findBarShown = false
+    }
+
+    /// The reader or its page goes away, and the find bar over it with them.
+    private func endReaderFind() {
+        guard readerFind != nil else { return }
+        readerFindInteraction?.dismissFindNavigator()
+        readerFindDidEnd()
     }
 
     /// There is a page to print: it is loaded, nothing covers it, and it is
@@ -2168,6 +2276,7 @@ final class MiniBrowserModel {
             // ends the reading view.
             scrollHidesBar = false
             readerRequest += 1
+            endReaderFind()
             readerArticle = nil
             readerLoading = false
         }

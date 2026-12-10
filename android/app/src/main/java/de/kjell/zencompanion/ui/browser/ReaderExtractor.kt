@@ -15,7 +15,23 @@ data class ReaderArticle(
     val site: String,
     val byline: String,
     val blocks: List<ReaderBlock>,
-)
+) {
+    /**
+     * The blocks the reader shows: a leading heading that just repeats the
+     * title is dropped, so the title is not printed twice (same rule as the
+     * iOS reader).
+     */
+    fun shownBlocks(): List<ReaderBlock> {
+        var items = blocks
+        while (items.isNotEmpty()) {
+            val first = items.first()
+            if (first.kind != "h1" && first.kind != "h2") break
+            if (!first.text.equals(title, ignoreCase = true)) break
+            items = items.drop(1)
+        }
+        return items
+    }
+}
 
 /**
  * Finds the article on a page and returns it as text.

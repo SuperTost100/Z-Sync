@@ -1062,6 +1062,35 @@ class MiniBrowserViewModelTests {
         assertFalse(vm.state.value.readerLoading)
         assertNull(vm.state.value.notice)
     }
+
+    @Test
+    fun findSearchesTheReaderWhileItCoversThePage() = runTest(mainDispatcherRule.testDispatcher) {
+        val vm = newViewModel()
+        vm.readerPayload = {
+            """{"title":"Notes","blocks":[{"kind":"p","text":"One note."},{"kind":"p","text":"Two notes."}]}"""
+        }
+        vm.toggleReader()
+        runCurrent()
+        vm.openFind()
+        vm.setFindQuery("note")
+
+        // The title twice (the line above it falls back to it), then the body.
+        vm.findInReader()
+        assertEquals("1/4", vm.state.value.findProgress)
+        // The page under the reader answers too; its count is not the bar's.
+        vm.setFindResult(0, 8)
+        assertEquals("1/4", vm.state.value.findProgress)
+
+        vm.stepReaderFind(forward = false)
+        assertEquals("4/4", vm.state.value.findProgress)
+        assertEquals(3, vm.state.value.readerFind?.active)
+
+        // Back on the page, the page's own count is the bar's again.
+        vm.closeReader()
+        assertNull(vm.state.value.readerFind)
+        vm.setFindResult(0, 8)
+        assertEquals("1/8", vm.state.value.findProgress)
+    }
 }
 
 private class RecordingSuggestionClient(

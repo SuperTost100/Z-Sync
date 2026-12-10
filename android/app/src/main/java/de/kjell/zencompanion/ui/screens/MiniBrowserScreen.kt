@@ -2266,6 +2266,7 @@ private fun BrowserPageScreen(
                         MiniBrowserReader(
                             article = state.readerArticle!!,
                             onClose = viewModel::closeReader,
+                            find = state.readerFind.takeIf { state.findVisible },
                         )
                     }
 
@@ -2348,8 +2349,12 @@ private fun BrowserPageScreen(
                         progress = state.findProgress,
                         barColor = barColor,
                         onQueryChange = viewModel::setFindQuery,
-                        onNext = { webView?.findNext(true) },
-                        onPrevious = { webView?.findNext(false) },
+                        onNext = {
+                            if (state.readerArticle != null) viewModel.stepReaderFind(true) else webView?.findNext(true)
+                        },
+                        onPrevious = {
+                            if (state.readerArticle != null) viewModel.stepReaderFind(false) else webView?.findNext(false)
+                        },
                         onClose = {
                             webView?.clearMatches()
                             viewModel.closeFind()
@@ -2839,10 +2844,14 @@ private fun BrowserPageScreen(
         )
     }
 
-    // Keep the find bar's matches in sync with the query.
-    LaunchedEffect(state.findVisible, state.findQuery) {
+    // Keep the find bar's matches in sync with the query. The reader covers
+    // the page, so while it is up the bar searches the reader's text instead.
+    LaunchedEffect(state.findVisible, state.findQuery, state.readerArticle) {
         if (!state.findVisible) return@LaunchedEffect
-        if (state.findQuery.isEmpty()) {
+        if (state.readerArticle != null) {
+            webView?.clearMatches()
+            viewModel.findInReader()
+        } else if (state.findQuery.isEmpty()) {
             webView?.clearMatches()
             viewModel.setFindResult(0, 0)
         } else {

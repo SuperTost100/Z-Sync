@@ -514,10 +514,12 @@ struct MiniBrowserView: View {
                     ReaderView(
                         article: article,
                         scheme: scheme,
-                        bottomClearance: pageBottomClearance
+                        bottomClearance: pageBottomClearance,
+                        find: model.readerFind
                     ) {
                         model.closeReader()
                     }
+                    .background(ReaderFindHost(model: model))
                     .transition(.opacity)
                 }
             }
@@ -2155,54 +2157,84 @@ private struct ReaderView: View {
     let scheme: ColorScheme
     /// Height of the floating chrome the text must stay above.
     var bottomClearance: CGFloat = 0
+    /// The find bar's matches while it is up over the reader.
+    var find: ReaderFind?
     var onClose: () -> Void
 
+    /// Where the header sits, for the find bar to scroll to.
+    private static let headerID = -1
+    // The page's own find colours: yellow for every match, orange for the one
+    // the bar is on, with dark ink on both so the word stays readable.
+    private static let matchColor = Color(red: 1, green: 0.92, blue: 0.23)
+    private static let activeMatchColor = Color(red: 1, green: 0.59, blue: 0.2)
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                topBar
+        let marks = Dictionary(grouping: find?.matches ?? [], by: \.text)
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    topBar(marks)
+                        .id(Self.headerID)
 
-                if !article.title.isEmpty {
-                    Text(article.title)
-                        .zenFont(26, weight: .bold, design: .rounded)
-                        .foregroundStyle(Palette.ink(scheme))
-                        .fixedSize(horizontal: false, vertical: true)
+                    if !article.title.isEmpty {
+                        marked(article.title, 1, marks)
+                            .zenFont(26, weight: .bold, design: .rounded)
+                            .foregroundStyle(Palette.ink(scheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if !article.byline.isEmpty {
+                        marked(article.byline, 2, marks)
+                            .zenFont(13, weight: .medium, design: .rounded)
+                            .foregroundStyle(Palette.ink(scheme).opacity(0.5))
+                    }
+
+                    ForEach(Array(blocks.enumerated()), id: \.element.id) { offset, block in
+                        blockView(block, text: marked(block.text, ReaderFind.headerTexts + offset, marks))
+                    }
                 }
-
-                if !article.byline.isEmpty {
-                    Text(article.byline)
-                        .zenFont(13, weight: .medium, design: .rounded)
-                        .foregroundStyle(Palette.ink(scheme).opacity(0.5))
-                }
-
-                ForEach(blocks) { block in
-                    blockView(block)
+                .padding(.horizontal, 22)
+                .padding(.top, 14)
+                .padding(.bottom, 36 + bottomClearance)
+                .frame(maxWidth: 680, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            }
+            // The highlighted match comes into view as the bar steps to it.
+            // shortcut: scrolls to the top of the block that holds the match,
+            // so a match deep in a block taller than the screen stays below
+            // the fold; scroll by the text's layout if such blocks turn up.
+            .onChange(of: find?.activeMatch) {
+                guard let match = find?.activeMatch else { return }
+                let block = match.text - ReaderFind.headerTexts
+                let target = blocks.indices.contains(block) ? blocks[block].id : Self.headerID
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(target, anchor: .top)
                 }
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 14)
-            .padding(.bottom, 36 + bottomClearance)
-            .frame(maxWidth: 680, alignment: .leading)
-            .frame(maxWidth: .infinity)
         }
         .background(Palette.background(scheme))
         .accessibilityLabel(Text("browser.reader"))
     }
 
-    /// The extracted body. A leading heading that just repeats the title is
-    /// dropped so the title is not printed twice.
-    private var blocks: [ReaderBlock] {
-        var items = article.blocks
-        while let first = items.first, first.kind == "h1" || first.kind == "h2" {
-            guard first.text.caseInsensitiveCompare(article.title) == .orderedSame else { break }
-            items.removeFirst()
+    private var blocks: [ReaderBlock] { article.shownBlocks }
+
+    /// Text number `index` (see `ReaderFind.texts(of:)`) with the find bar's
+    /// matches in it marked.
+    private func marked(_ string: String, _ index: Int, _ marks: [Int: [ReaderFind.Match]]) -> Text {
+        guard let matches = marks[index] else { return Text(verbatim: string) }
+        var attributed = AttributedString(string)
+        for match in matches {
+            guard let range = Range(match.range, in: attributed) else { continue }
+            let color: Color = match == find?.activeMatch ? Self.activeMatchColor : Self.matchColor
+            attributed[range].backgroundColor = color
+            attributed[range].foregroundColor = Color.black
         }
-        return items
+        return Text(attributed)
     }
 
-    private var topBar: some View {
+    private func topBar(_ marks: [Int: [ReaderFind.Match]]) -> some View {
         HStack(spacing: 10) {
-            Text(article.site.isEmpty ? article.title : article.site)
+            marked(article.site.isEmpty ? article.title : article.site, 0, marks)
                 .zenFont(12, weight: .semibold, design: .rounded)
                 .tracking(0.6)
                 .foregroundStyle(Palette.ink(scheme).opacity(0.45))
@@ -2225,22 +2257,22 @@ private struct ReaderView: View {
     }
 
     @ViewBuilder
-    private func blockView(_ block: ReaderBlock) -> some View {
+    private func blockView(_ block: ReaderBlock, text: Text) -> some View {
         switch block.kind {
         case "h1", "h2":
-            Text(block.text)
+            text
                 .zenFont(20, weight: .semibold, design: .rounded)
                 .foregroundStyle(Palette.ink(scheme))
                 .padding(.top, 8)
                 .fixedSize(horizontal: false, vertical: true)
         case "h3", "h4", "h5", "h6":
-            Text(block.text)
+            text
                 .zenFont(17, weight: .semibold, design: .rounded)
                 .foregroundStyle(Palette.ink(scheme))
                 .padding(.top, 4)
                 .fixedSize(horizontal: false, vertical: true)
         case "blockquote":
-            Text(block.text)
+            text
                 .zenFont(16, design: .rounded)
                 .italic()
                 .foregroundStyle(Palette.ink(scheme).opacity(0.7))
@@ -2252,7 +2284,7 @@ private struct ReaderView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
         case "pre":
-            Text(block.text)
+            text
                 .zenFont(13.5, design: .monospaced)
                 .foregroundStyle(Palette.ink(scheme).opacity(0.85))
                 .padding(12)
@@ -2266,18 +2298,90 @@ private struct ReaderView: View {
                 Text(verbatim: "•")
                     .zenFont(15, weight: .bold, design: .rounded)
                     .foregroundStyle(Palette.ink(scheme).opacity(0.6))
-                Text(block.text)
+                text
                     .zenFont(17, design: .rounded)
                     .foregroundStyle(Palette.ink(scheme).opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
             }
         default:
-            Text(block.text)
+            text
                 .zenFont(17, design: .rounded)
                 .foregroundStyle(Palette.ink(scheme).opacity(0.9))
                 .lineSpacing(5)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+/// Hosts the system find bar while the reader is up. The bar's session asks
+/// the model, which keeps the matches for the reader to draw.
+private struct ReaderFindHost: UIViewRepresentable {
+    let model: MiniBrowserModel
+
+    func makeUIView(context: Context) -> ReaderFindHostView {
+        let view = ReaderFindHostView()
+        updateUIView(view, context: context)
+        return view
+    }
+
+    func updateUIView(_ view: ReaderFindHostView, context: Context) {
+        view.model = model
+        model.readerFindInteraction = view.finder
+    }
+}
+
+private final class ReaderFindHostView: UIView, UIFindInteractionDelegate {
+    weak var model: MiniBrowserModel?
+    private(set) lazy var finder = UIFindInteraction(sessionDelegate: self)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        addInteraction(finder)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not used")
+    }
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    func findInteraction(_ interaction: UIFindInteraction, sessionFor view: UIView) -> UIFindSession? {
+        guard let model else { return nil }
+        return ReaderFindSession(model: model)
+    }
+
+    func findInteraction(_ interaction: UIFindInteraction, didEnd session: UIFindSession) {
+        model?.readerFindDidEnd()
+    }
+}
+
+/// The find bar's session over the reader. It keeps nothing of its own: the
+/// model holds the matches, so the reader view can draw them.
+private final class ReaderFindSession: UIFindSession {
+    private weak var model: MiniBrowserModel?
+
+    init(model: MiniBrowserModel) {
+        self.model = model
+        super.init()
+    }
+
+    override var resultCount: Int { model?.readerFind?.matches.count ?? 0 }
+
+    override var highlightedResultIndex: Int {
+        guard let find = model?.readerFind, find.activeMatch != nil else { return NSNotFound }
+        return find.active
+    }
+
+    override func performSearch(query: String, options: UITextSearchOptions?) {
+        model?.findInReader(query)
+    }
+
+    override func highlightNextResult(in direction: UITextStorageDirection) {
+        model?.stepReaderFind(forward: direction == .forward)
+    }
+
+    override func invalidateFoundResults() {
+        model?.findInReader("")
     }
 }
 

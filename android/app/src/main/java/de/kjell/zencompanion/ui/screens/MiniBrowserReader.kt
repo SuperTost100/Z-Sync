@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -23,9 +24,15 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -34,23 +41,40 @@ import androidx.compose.ui.unit.sp
 import de.kjell.zencompanion.R
 import de.kjell.zencompanion.ui.browser.ReaderArticle
 import de.kjell.zencompanion.ui.browser.ReaderBlock
+import de.kjell.zencompanion.ui.browser.ReaderFind
 import de.kjell.zencompanion.ui.theme.LocalZenColors
 import de.kjell.zencompanion.ui.theme.ZenType
 
 /**
  * The page as plain text, over the web pane and under the bar (port of iOS
  * `ReaderView`). The page stays loaded underneath, so closing it is instant.
+ * While the find bar is open, [find] marks its matches in the text.
  */
 @Composable
 internal fun MiniBrowserReader(
     article: ReaderArticle,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    find: ReaderFind? = null,
 ) {
     val colors = LocalZenColors.current
-    val blocks = readerBlocks(article)
+    val blocks = remember(article) { article.shownBlocks() }
+    val marks = remember(find) { FindMarks(find) }
+    val listState = rememberLazyListState()
+
+    // The highlighted match comes into view as the bar steps to it.
+    // shortcut: scrolls to the top of the item that holds the match, so a
+    // match deep in a block taller than the screen stays below the fold;
+    // scroll by the text's layout if such blocks turn up.
+    val target = find?.activeMatch
+    LaunchedEffect(target) {
+        val match = target ?: return@LaunchedEffect
+        val item = if (match.text < ReaderFind.HEADER_TEXTS) 0 else match.text - ReaderFind.HEADER_TEXTS + 1
+        listState.animateScrollToItem(item)
+    }
 
     LazyColumn(
+        state = listState,
         modifier = modifier
             .fillMaxSize()
             .background(colors.background),
@@ -58,10 +82,10 @@ internal fun MiniBrowserReader(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item(key = "reader-header") {
-            ReaderHeader(article = article, onClose = onClose)
+            ReaderHeader(article = article, marks = marks, onClose = onClose)
         }
-        itemsIndexed(blocks, key = { index, _ -> "reader-$index" }) { _, block ->
-            ReaderBlockView(block)
+        itemsIndexed(blocks, key = { index, _ -> "reader-$index" }) { index, block ->
+            ReaderBlockView(block, marks.text(block.text, ReaderFind.HEADER_TEXTS + index))
         }
         item(key = "reader-footer") {
             Spacer(Modifier.height(20.dp))
@@ -70,12 +94,12 @@ internal fun MiniBrowserReader(
 }
 
 @Composable
-private fun ReaderHeader(article: ReaderArticle, onClose: () -> Unit) {
+private fun ReaderHeader(article: ReaderArticle, marks: FindMarks, onClose: () -> Unit) {
     val colors = LocalZenColors.current
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = article.site.ifEmpty { article.title },
+                text = marks.text(article.site.ifEmpty { article.title }, 0),
                 style = ZenType.rounded(12, FontWeight.SemiBold),
                 color = colors.ink.copy(alpha = 0.45f),
                 maxLines = 1,
@@ -96,7 +120,7 @@ private fun ReaderHeader(article: ReaderArticle, onClose: () -> Unit) {
         }
         if (article.title.isNotEmpty()) {
             Text(
-                text = article.title,
+                text = marks.text(article.title, 1),
                 style = ZenType.rounded(26, FontWeight.Bold),
                 color = colors.ink,
                 modifier = Modifier.padding(top = 10.dp),
@@ -104,7 +128,7 @@ private fun ReaderHeader(article: ReaderArticle, onClose: () -> Unit) {
         }
         if (article.byline.isNotEmpty()) {
             Text(
-                text = article.byline,
+                text = marks.text(article.byline, 2),
                 style = ZenType.rounded(13, FontWeight.Medium),
                 color = colors.ink.copy(alpha = 0.5f),
                 modifier = Modifier.padding(top = 6.dp),
@@ -114,17 +138,17 @@ private fun ReaderHeader(article: ReaderArticle, onClose: () -> Unit) {
 }
 
 @Composable
-private fun ReaderBlockView(block: ReaderBlock) {
+private fun ReaderBlockView(block: ReaderBlock, text: AnnotatedString) {
     val colors = LocalZenColors.current
     when (block.kind) {
         "h1", "h2" -> Text(
-            text = block.text,
+            text = text,
             style = ZenType.rounded(20, FontWeight.SemiBold),
             color = colors.ink,
         )
 
         "h3", "h4", "h5", "h6" -> Text(
-            text = block.text,
+            text = text,
             style = ZenType.rounded(17, FontWeight.SemiBold),
             color = colors.ink,
         )
@@ -142,7 +166,7 @@ private fun ReaderBlockView(block: ReaderBlock) {
                     .background(colors.ink.copy(alpha = 0.25f)),
             )
             Text(
-                text = block.text,
+                text = text,
                 style = ZenType.rounded(16, FontWeight.Normal).copy(fontStyle = FontStyle.Italic),
                 color = colors.ink.copy(alpha = 0.7f),
                 modifier = Modifier.padding(start = 14.dp),
@@ -150,7 +174,7 @@ private fun ReaderBlockView(block: ReaderBlock) {
         }
 
         "pre" -> Text(
-            text = block.text,
+            text = text,
             style = ZenType.rounded(13, FontWeight.Normal).copy(fontFamily = FontFamily.Monospace),
             color = colors.ink.copy(alpha = 0.85f),
             modifier = Modifier
@@ -167,14 +191,14 @@ private fun ReaderBlockView(block: ReaderBlock) {
             )
             Spacer(Modifier.width(9.dp))
             Text(
-                text = block.text,
+                text = text,
                 style = ZenType.rounded(17, FontWeight.Normal),
                 color = colors.ink.copy(alpha = 0.9f),
             )
         }
 
         else -> Text(
-            text = block.text,
+            text = text,
             style = ZenType.rounded(17, FontWeight.Normal).copy(lineHeight = 25.sp),
             color = colors.ink.copy(alpha = 0.9f),
         )
@@ -182,17 +206,26 @@ private fun ReaderBlockView(block: ReaderBlock) {
 }
 
 /**
- * Drops a leading heading that just repeats the title, so the title is not
- * printed twice (same rule as the iOS reader).
+ * The find bar's matches, sorted by the text they are in, so each text marks
+ * its own without going through all of them.
  */
-@Composable
-private fun readerBlocks(article: ReaderArticle): List<ReaderBlock> {
-    var items = article.blocks
-    while (items.isNotEmpty()) {
-        val first = items.first()
-        if (first.kind != "h1" && first.kind != "h2") break
-        if (!first.text.equals(article.title, ignoreCase = true)) break
-        items = items.drop(1)
+private class FindMarks(find: ReaderFind?) {
+    private val active = find?.activeMatch
+    private val byText = find?.matches.orEmpty().groupBy { it.text }
+
+    /** Text number [index] (see [ReaderFind.texts]) with its matches marked. */
+    fun text(text: String, index: Int): AnnotatedString {
+        val matches = byText[index] ?: return AnnotatedString(text)
+        return buildAnnotatedString {
+            append(text)
+            matches.forEach { match ->
+                addStyle(if (match == active) ActiveMatchStyle else MatchStyle, match.start, match.end)
+            }
+        }
     }
-    return items
 }
+
+// The page's own find colours: yellow for every match, orange for the one the
+// bar is on, with dark ink on both in either mode so the word stays readable.
+private val MatchStyle = SpanStyle(color = Color.Black, background = Color(0xFFFFEB3B))
+private val ActiveMatchStyle = SpanStyle(color = Color.Black, background = Color(0xFFFF9632))

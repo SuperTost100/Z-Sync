@@ -239,6 +239,8 @@ class MiniBrowserViewModel(
         val findVisible: Boolean = false,
         val findQuery: String = "",
         val findProgress: String? = null,
+        /** The find bar's matches in the reader, while the reader is up. */
+        val readerFind: ReaderFind? = null,
         /** Suggestions for the text being typed. Empty hides the list. */
         /** Pages from the history for the same text, above the suggestions. */
         val historySuggestions: List<BrowserVisit> = emptyList(),
@@ -615,6 +617,7 @@ class MiniBrowserViewModel(
                     findVisible = false,
                     findQuery = "",
                     findProgress = null,
+                    readerFind = null,
                 )
             }
         }
@@ -1144,7 +1147,7 @@ class MiniBrowserViewModel(
     }
 
     fun closeFind() {
-        _state.update { it.copy(findVisible = false, findQuery = "", findProgress = null) }
+        _state.update { it.copy(findVisible = false, findQuery = "", findProgress = null, readerFind = null) }
     }
 
     fun setFindQuery(query: String) {
@@ -1156,7 +1159,27 @@ class MiniBrowserViewModel(
      * counter from one, so the first highlighted match reads "1/N".
      */
     fun setFindResult(activeOrdinal: Int, total: Int) {
-        _state.update { it.copy(findProgress = findProgress(activeOrdinal, total)) }
+        _state.update {
+            // Under the reader the page's matches are not what the bar shows.
+            if (it.readerArticle != null) it else it.copy(findProgress = findProgress(activeOrdinal, total))
+        }
+    }
+
+    /** The reader is up: the bar searches the reader's text, not the page under it. */
+    fun findInReader() {
+        _state.update {
+            val article = it.readerArticle ?: return@update it
+            val find = ReaderFind.search(article, it.findQuery)
+            it.copy(readerFind = find, findProgress = find.progress)
+        }
+    }
+
+    /** The find bar's arrows while the reader is up. */
+    fun stepReaderFind(forward: Boolean) {
+        _state.update {
+            val find = it.readerFind?.step(forward) ?: return@update it
+            it.copy(readerFind = find, findProgress = find.progress)
+        }
     }
 
     // MARK: - Reader
@@ -1173,7 +1196,7 @@ class MiniBrowserViewModel(
     fun closeReader() {
         // A parse still running for this page must not open the reader again.
         readerRequest++
-        _state.update { it.copy(readerArticle = null, readerLoading = false) }
+        _state.update { it.copy(readerArticle = null, readerLoading = false, readerFind = null) }
     }
 
     private fun loadReader() {

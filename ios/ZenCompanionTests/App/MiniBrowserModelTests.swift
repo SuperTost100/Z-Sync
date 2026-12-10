@@ -1564,6 +1564,81 @@ final class MiniBrowserModelTests: XCTestCase {
         let (model, _) = makeModel(initialURL: URL(string: "about:blank")!)
         XCTAssertFalse(model.canBookmarkPage)
     }
+
+    // MARK: - Find in the reader
+
+    private let catsArticle = ReaderArticle(
+        title: "Cats and dogs",
+        site: "",
+        byline: "By a cat person",
+        blocks: [
+            // Repeats the title: the reader drops it, so find must not count it.
+            ReaderBlock(id: 0, kind: "h1", text: "Cats and dogs"),
+            ReaderBlock(id: 1, kind: "p", text: "A CAT sleeps. Another cat eats."),
+            ReaderBlock(id: 2, kind: "p", text: "Dogs bark."),
+        ]
+    )
+
+    func testReaderFindSearchesWhatTheReaderShows() {
+        XCTAssertEqual(
+            ReaderFind.texts(of: catsArticle),
+            ["Cats and dogs", "Cats and dogs", "By a cat person", "A CAT sleeps. Another cat eats.", "Dogs bark."]
+        )
+    }
+
+    func testReaderFindMatchesIgnoreCaseInReadingOrder() {
+        let find = ReaderFind(query: "cat", in: catsArticle)
+
+        XCTAssertEqual(find.matches, [
+            // The line above the title falls back to the title without a site.
+            ReaderFind.Match(text: 0, range: NSRange(location: 0, length: 3)),
+            ReaderFind.Match(text: 1, range: NSRange(location: 0, length: 3)),
+            ReaderFind.Match(text: 2, range: NSRange(location: 5, length: 3)),
+            ReaderFind.Match(text: 3, range: NSRange(location: 2, length: 3)),
+            ReaderFind.Match(text: 3, range: NSRange(location: 22, length: 3)),
+        ])
+        XCTAssertEqual(find.active, 0)
+        XCTAssertEqual(find.activeMatch, find.matches.first)
+    }
+
+    func testReaderFindMatchesDoNotOverlap() {
+        let article = ReaderArticle(title: "", site: "", byline: "", blocks: [ReaderBlock(id: 0, kind: "p", text: "aaaa")])
+
+        XCTAssertEqual(ReaderFind(query: "aa", in: article).matches, [
+            ReaderFind.Match(text: 3, range: NSRange(location: 0, length: 2)),
+            ReaderFind.Match(text: 3, range: NSRange(location: 2, length: 2)),
+        ])
+    }
+
+    func testReaderFindStepsGoRoundBothWays() {
+        var find = ReaderFind(query: "dogs", in: catsArticle)
+        XCTAssertEqual(find.matches.count, 3)
+
+        find.step(forward: false)
+        XCTAssertEqual(find.active, 2)
+        find.step(forward: true)
+        XCTAssertEqual(find.active, 0)
+        find.step(forward: true)
+        XCTAssertEqual(find.active, 1)
+    }
+
+    func testReaderFindWithoutMatchesHasNothingToHighlight() {
+        var find = ReaderFind(query: "horse", in: catsArticle)
+        find.step(forward: true)
+
+        XCTAssertTrue(find.matches.isEmpty)
+        XCTAssertNil(find.activeMatch)
+        XCTAssertTrue(ReaderFind(query: "", in: catsArticle).matches.isEmpty)
+    }
+
+    /// Without the reader up, the find bar's reader calls change nothing.
+    func testReaderFindNeedsTheReader() {
+        let (model, _) = makeModel(initialURL: URL(string: "https://example.com")!)
+        model.findInReader("cat")
+        model.stepReaderFind(forward: true)
+        XCTAssertNil(model.readerFind)
+        XCTAssertFalse(model.findBarShown)
+    }
 }
 
 // MARK: - Fakes
