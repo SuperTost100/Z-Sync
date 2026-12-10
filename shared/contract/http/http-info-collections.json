@@ -1,0 +1,27 @@
+{
+  "contract": 1,
+  "id": "http-info-collections",
+  "purpose": "Change check (§7): GET /info/collections returns 200 with a plain JSON object that maps each collection holding data to its last-modified time in seconds. A collection without data is absent from the object.",
+  "input": {
+    "request": {
+      "method": "GET",
+      "path": "/info/collections",
+      "headers": {}
+    }
+  },
+  "expect": {
+    "response": {
+      "status": 200,
+      "headers": {
+        "X-Last-Modified": "1700000300.00"
+      },
+      "body": {
+        "bookmarks": 1700000300.00,
+        "crypto": 1700000000.00,
+        "meta": 1700000000.00,
+        "prefs": 1700000100.25,
+        "spaces": 1700000200.50
+      }
+    }
+  }
+}
