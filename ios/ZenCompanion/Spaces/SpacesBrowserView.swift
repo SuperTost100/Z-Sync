@@ -425,9 +425,9 @@ struct SpacesBrowserView: View {
                             .mask {
                                 Rectangle().padding(.vertical, -10_000)
                             }
-                            .scrollPosition(id: Binding(
+                            .scrollPosition(id: Binding<Int?>(
                                 get: { model.pagerPosition },
-                                set: { if let val = $0 { model.pagerMoved(to: val) } }
+                                set: { (val: Int?) in if let val { model.pagerMoved(to: val) } }
                             ))
                             // The live swipe fraction: the background and the
                             // content's tone follow this instead of the page

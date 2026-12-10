@@ -189,6 +189,22 @@ struct MiniBrowserView: View {
     /// Behind the receded page: the tab switcher's fog.
     private var recededBackdrop: some View { NebelwaldBackground() }
 
+    /// Everything behind the page. Its own property, because inline in `body`
+    /// Xcode 26.6 gives up type-checking the chain it hangs on.
+    private var screenBackdrop: some View {
+        ZStack {
+            baseBackdrop
+            // Shows around the page while it steps back.
+            recededBackdrop
+                .opacity(pageRecedes ? 1 : 0)
+            // The status bar goes dark with the private page's cover.
+            if model.isPrivate, pageFloats || privateCoverHolds {
+                Palette.background(.dark).opacity(privateCoverFade)
+            }
+        }
+        .ignoresSafeArea()
+    }
+
     /// Keyboard focus, the tap that opens the composer, or the search-open first paint.
     private var addressEditing: Bool { editingAddress || isAddressFocused || startsInSearch }
 
@@ -687,19 +703,7 @@ struct MiniBrowserView: View {
                     .zIndex(pages.peekOpening ? 5.5 : 7)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            .background {
-                ZStack {
-                    baseBackdrop
-                    // Shows around the page while it steps back.
-                    recededBackdrop
-                        .opacity(pageRecedes ? 1 : 0)
-                    // The status bar goes dark with the private page's cover.
-                    if model.isPrivate, pageFloats || privateCoverHolds {
-                        Palette.background(.dark).opacity(privateCoverFade)
-                    }
-                }
-                .ignoresSafeArea()
-            }
+            .background { screenBackdrop }
             .onChange(of: pages.peekOpening) { _, opening in
                 guard opening else { return }
                 // Unfolded at once, unseen, then faded in: the bar does not
