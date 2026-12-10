@@ -364,12 +364,21 @@ internal fun MiniBrowserWebView(
             // registered here stays with the WebContents it was registered on:
             // so this runs again for a popup window, once its contents are in.
             var colorReadPending = false
+            var firstScrollAt = 0L
+            var lastScrollAt = 0L
             // The colour at the page's top changes as a header scrolls away;
-            // one read per pause in the scrolling is enough.
-            val readColorAfterScroll = Runnable {
-                colorReadPending = false
-                webView.evaluateJavascript(PAGE_COLOR_SCRIPT) { result ->
-                    onSiteThemeColorChange(parseCssColor(result))
+            // it is read once the scrolling pauses (see `scrollColorReadDelay`).
+            val readColorAfterScroll = object : Runnable {
+                override fun run() {
+                    val wait = scrollColorReadDelay(SystemClock.uptimeMillis(), firstScrollAt, lastScrollAt)
+                    if (wait > 0) {
+                        webView.postDelayed(this, wait)
+                        return
+                    }
+                    colorReadPending = false
+                    webView.evaluateJavascript(PAGE_COLOR_SCRIPT) { result ->
+                        onSiteThemeColorChange(parseCssColor(result))
+                    }
                 }
             }
             // A WebView scrolls its content internally, so its own
@@ -380,9 +389,11 @@ internal fun MiniBrowserWebView(
                 onScroll = { scrollY, userDriven ->
                     webView.post {
                         onScrollChange(scrollY, userDriven)
+                        lastScrollAt = SystemClock.uptimeMillis()
                         if (!colorReadPending) {
                             colorReadPending = true
-                            webView.postDelayed(readColorAfterScroll, 250)
+                            firstScrollAt = lastScrollAt
+                            webView.postDelayed(readColorAfterScroll, SCROLL_COLOR_SETTLE_MS)
                         }
                     }
                 },
@@ -1370,6 +1381,25 @@ internal val PAGE_COLOR_SCRIPT = """
         return canvas;
     })()
 """.trimIndent()
+
+/** The page has been still this long: the scrolling paused, so its colour is read. */
+internal const val SCROLL_COLOR_SETTLE_MS = 150L
+
+/** Unbroken scrolling still gets a colour read this often, for a header that scrolls away under a long drag. */
+internal const val SCROLL_COLOR_MAX_WAIT_MS = 500L
+
+/**
+ * How much longer the colour read after a scroll waits, 0 when it is due. Each
+ * read runs [PAGE_COLOR_SCRIPT] in the page, hit tests and computed styles
+ * included, so it waits for the scrolling to pause rather than running four
+ * times a second for as long as the page moves.
+ *
+ * iOS port: `MiniBrowserWebDriver.scrollColorReadDelay` in `Browser/MiniBrowserWebDriver.swift`.
+ */
+internal fun scrollColorReadDelay(now: Long, firstScrollAt: Long, lastScrollAt: Long): Long {
+    val due = minOf(lastScrollAt + SCROLL_COLOR_SETTLE_MS, firstScrollAt + SCROLL_COLOR_MAX_WAIT_MS)
+    return (due - now).coerceAtLeast(0L)
+}
 
 /** Receives the page's scroll offset and pull permission. Called on a WebView thread. */
 private class ScrollBridge(

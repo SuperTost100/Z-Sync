@@ -20,7 +20,7 @@ enum BlockedResourceReport {
       if (!handler) return;
       var selector = 'script[src],img[src],iframe[src],source[src],video[src],audio[src],embed[src],' +
         'link[rel~="stylesheet"][href],link[rel~="preload"][href],link[rel~="icon"][href]';
-      var seen = {}, queue = [], timer = null, count = 0;
+      var seen = {}, queue = [], timer = null, count = 0, observer = null;
       function add(value) {
         if (!value || count >= 2000) return;
         var href;
@@ -29,6 +29,9 @@ enum BlockedResourceReport {
         seen[href] = true;
         count++;
         queue.push(href);
+        // Nothing more is counted past the cap, so the page's insertions stop
+        // being watched too: each one cost a selector query on its subtree.
+        if (count >= 2000 && observer) observer.disconnect();
         if (!timer) timer = setTimeout(flush, 500);
       }
       function flush() {
@@ -36,16 +39,18 @@ enum BlockedResourceReport {
         if (queue.length) handler.postMessage({ urls: queue.splice(0, queue.length) });
       }
       function scan(node) {
+        if (count >= 2000) return;
         if (node.matches && node.matches(selector)) add(node.getAttribute('src') || node.getAttribute('href'));
         if (node.querySelectorAll) {
           node.querySelectorAll(selector).forEach(function (el) { add(el.getAttribute('src') || el.getAttribute('href')); });
         }
       }
-      new MutationObserver(function (records) {
+      observer = new MutationObserver(function (records) {
         records.forEach(function (record) {
           record.addedNodes.forEach(function (node) { if (node.nodeType === 1) scan(node); });
         });
-      }).observe(document, { childList: true, subtree: true });
+      });
+      observer.observe(document, { childList: true, subtree: true });
       if (document.documentElement) scan(document.documentElement);
     })();
     """

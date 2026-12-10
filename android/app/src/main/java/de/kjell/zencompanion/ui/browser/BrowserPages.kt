@@ -112,9 +112,11 @@ class PageSession(
     private val main = Handler(Looper.getMainLooper())
     val blocker: PageBlocker = run {
         lateinit var created: PageBlocker
-        created = PageBlocker { generation, count ->
-            main.post { if (generation == created.generation) viewModel.onBlockedCountChange(count) }
-        }
+        val batcher = BlockedCountBatcher(
+            schedule = { main.postDelayed(it, BLOCKED_COUNT_BATCH_MS) },
+            deliver = { generation, count -> if (generation == created.generation) viewModel.onBlockedCountChange(count) },
+        )
+        created = PageBlocker(batcher::offer)
         created
     }
 

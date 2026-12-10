@@ -10,7 +10,9 @@ import de.kjell.zencompanion.data.blockingSiteKey
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The answer for a blocked request: the WebView turns a body it can't read
@@ -117,6 +119,40 @@ class PageBlocker(
     fun cosmeticCSS(frameHost: String?): String {
         if (originalPage != null) return "[]"
         return ContentBlocking.cosmeticCSS(frameHost, pageHost, settings)
+    }
+}
+
+/** How long blocked counts gather before one reaches the page's state; iOS reports at the same pace. */
+internal const val BLOCKED_COUNT_BATCH_MS = 500L
+
+/**
+ * Hands [PageBlocker]'s counts on at most once per [schedule] delay. An
+ * ad-heavy page blocks 50 to 150 requests while it loads, and each count
+ * reaching the page's state on its own recomposed the browser screen that
+ * many times. Only the newest count is kept, and the last one always goes
+ * out, so the number settles on the same exact count as before. A count from
+ * an older document never replaces a newer one: [deliver] still drops counts
+ * whose document is gone, and the newer document's count must not be lost.
+ */
+internal class BlockedCountBatcher(
+    /** Runs the runnable later, on the thread [deliver] expects. */
+    private val schedule: (Runnable) -> Unit,
+    private val deliver: (generation: Int, count: Int) -> Unit,
+) {
+    private val latest = AtomicReference<Pair<Int, Int>?>(null)
+    private val scheduled = AtomicBoolean(false)
+
+    // The flag is cleared before the count is taken: a count offered after
+    // the take finds the flag clear and schedules the next run itself.
+    private val flush = Runnable {
+        scheduled.set(false)
+        latest.getAndSet(null)?.let { (generation, count) -> deliver(generation, count) }
+    }
+
+    /** Called from the WebView's request threads. */
+    fun offer(generation: Int, count: Int) {
+        latest.getAndUpdate { old -> if (old != null && old.first > generation) old else generation to count }
+        if (scheduled.compareAndSet(false, true)) schedule(flush)
     }
 }
 

@@ -769,6 +769,19 @@ final class MiniBrowserModelTests: XCTestCase {
         XCTAssertTrue(MiniBrowserWebDriver.pageColorScript.contains("elementFromPoint"))
     }
 
+    /// The page colour is read once the scrolling pauses, and at least every
+    /// half second while it goes on, for a header that scrolls away.
+    func testAScrollColourReadWaitsForThePageToPause() {
+        let settle = MiniBrowserWebDriver.scrollColorSettle
+        // Still scrolling, well inside the longest wait: wait out the pause.
+        XCTAssertEqual(MiniBrowserWebDriver.scrollColorReadDelay(now: 0.1, firstScrollAt: 0, lastScrollAt: 0.1), settle, accuracy: 0.0001)
+        // Quiet for the whole pause: due now.
+        XCTAssertEqual(MiniBrowserWebDriver.scrollColorReadDelay(now: 0.25, firstScrollAt: 0, lastScrollAt: 0.1), 0)
+        // Unbroken scrolling: due once the longest wait has passed.
+        XCTAssertEqual(MiniBrowserWebDriver.scrollColorReadDelay(now: 0.48, firstScrollAt: 0, lastScrollAt: 0.47), 0.02, accuracy: 0.0001)
+        XCTAssertEqual(MiniBrowserWebDriver.scrollColorReadDelay(now: 0.5, firstScrollAt: 0, lastScrollAt: 0.496), 0)
+    }
+
     func testTheSpinnerContrastsWithThePageBehindIt() {
         XCTAssertGreaterThan(
             whiteLevel(MiniBrowserRefresh.spinnerTint(pageIsDark: true)),

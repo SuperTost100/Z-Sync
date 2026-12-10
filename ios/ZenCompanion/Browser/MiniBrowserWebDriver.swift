@@ -143,6 +143,9 @@ final class MiniBrowserWebDriver: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// scrolls away changes the colour at the top, but one read per pause is
     /// enough.
     private var colorReadPending = false
+    /// The first and the latest scroll the waiting colour read covers.
+    private var firstScrollAt: CFTimeInterval = 0
+    private var lastScrollAt: CFTimeInterval = 0
     /// When the app's own banner handling last clicked a control on this page.
     /// A confirm() that follows within `CookieBannerConfirm.window` belongs to
     /// that choice, not to the reader.
@@ -958,13 +961,49 @@ final class MiniBrowserWebDriver: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// The colour at the top of the page may change as it scrolls, when a
     /// header scrolls away or a sticky one takes its place.
     private func scheduleScrollColorRead() {
+        lastScrollAt = CACurrentMediaTime()
         guard !colorReadPending else { return }
         colorReadPending = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        firstScrollAt = lastScrollAt
+        readColorAfterScroll(in: Self.scrollColorSettle)
+    }
+
+    private func readColorAfterScroll(in delay: CFTimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
+            let wait = Self.scrollColorReadDelay(
+                now: CACurrentMediaTime(),
+                firstScrollAt: self.firstScrollAt,
+                lastScrollAt: self.lastScrollAt
+            )
+            if wait > 0 {
+                self.readColorAfterScroll(in: wait)
+                return
+            }
             self.colorReadPending = false
             self.readPageColor()
         }
+    }
+
+    /// The page has been still this long: the scrolling paused, so its colour is read.
+    static let scrollColorSettle: CFTimeInterval = 0.15
+    /// Unbroken scrolling still gets a colour read this often, for a header
+    /// that scrolls away under a long drag.
+    static let scrollColorMaxWait: CFTimeInterval = 0.5
+
+    /// How much longer the colour read after a scroll waits, 0 when it is due.
+    /// Each read runs `pageColorScript` in the page, hit tests and computed
+    /// styles included, so it waits for the scrolling to pause rather than
+    /// running four times a second for as long as the page moves.
+    ///
+    /// Android port: `scrollColorReadDelay` in `ui/screens/MiniBrowserWebView.kt`.
+    static func scrollColorReadDelay(
+        now: CFTimeInterval,
+        firstScrollAt: CFTimeInterval,
+        lastScrollAt: CFTimeInterval
+    ) -> CFTimeInterval {
+        let due = min(lastScrollAt + scrollColorSettle, firstScrollAt + scrollColorMaxWait)
+        return max(due - now, 0)
     }
 
     /// The colour the page shows at its top edge, as Safari tints its bar.

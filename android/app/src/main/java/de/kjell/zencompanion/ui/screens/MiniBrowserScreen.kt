@@ -350,9 +350,12 @@ fun MiniBrowserScreen(
         openPages.firstOrNull { it.id == session?.id }?.url.orEmpty().isNotEmpty()
     // The reader covers this page the way the overview does: while it is open
     // the download question cannot be shown, so automatic preparation waits.
+    // Only the derived flag is read here: reading the whole page state would
+    // recompose the entire browser on every progress step, title and keystroke.
     val readerOpen = session?.let { active ->
-        val activeState by active.viewModel.state.collectAsState()
-        activeState.readerArticle != null
+        val activeState = active.viewModel.state.collectAsState()
+        val open by remember(activeState) { derivedStateOf { activeState.value.readerArticle != null } }
+        open
     } ?: false
     // A page that just came on screen can ask for the language pack it needs:
     // the download question is only shown on the page the reader looks at.
@@ -987,8 +990,15 @@ fun MiniBrowserScreen(
         // Nothing of the screen behind the browser shows around a flying page:
         // the page's own color lies under it, as it does on iOS.
         if ((pageFloats || privateCoverHolds) && session != null) {
-            val floating by session.viewModel.state.collectAsState()
-            val under = floating.siteThemeColor.takeIf { floating.pageError == null } ?: MaterialTheme.colorScheme.surface
+            // The colour alone, for the same reason as `readerOpen` above.
+            val floating = session.viewModel.state.collectAsState()
+            val floatingColor by remember(floating) {
+                derivedStateOf {
+                    val page = floating.value
+                    page.siteThemeColor.takeIf { page.pageError == null }
+                }
+            }
+            val under = floatingColor ?: MaterialTheme.colorScheme.surface
             Box(
                 Modifier
                     .fillMaxSize()
