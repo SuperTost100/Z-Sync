@@ -1925,7 +1925,6 @@ private fun Dock(
             width = PageDockSide,
             height = PageDockSide,
             onClick = onOpenPages,
-            modifier = Modifier.semantics { contentDescription = pagesDescription },
             face = { color -> PageCountBadge(count = pageCount, color = color, small = true) },
         )
 
@@ -2105,7 +2104,7 @@ internal fun OverviewDock(
             Spacer(Modifier.weight(1f))
             DockButton(
                 icon = Icons.Outlined.Laptop,
-                description = "Show spaces",
+                description = stringResource(R.string.browser_show_spaces),
                 tint = zen.ink,
                 width = side,
                 height = side,
@@ -2191,10 +2190,13 @@ internal fun DockButton(
     container: Color? = null,
 ) {
     val glow = LocalBarGlow.current
+    // A face draws its own glyphs without a description, so the button
+    // carries the label itself; TalkBack would otherwise read nothing.
+    val labelled = if (face != null) modifier.semantics { contentDescription = description } else modifier
     if (onLongClick == null && glow == null) {
         FilledTonalIconButton(
             onClick = onClick,
-            modifier = modifier.size(width, height),
+            modifier = labelled.size(width, height),
             shapes = IconButtonDefaults.shapes(),
             colors = if (container != null) {
                 IconButtonDefaults.filledTonalIconButtonColors(
@@ -2221,7 +2223,7 @@ internal fun DockButton(
         )
         val shape = RoundedCornerShape(corner)
         Box(
-            modifier = modifier
+            modifier = labelled
                 .size(width, height)
                 .then(
                     if (glow != null) {

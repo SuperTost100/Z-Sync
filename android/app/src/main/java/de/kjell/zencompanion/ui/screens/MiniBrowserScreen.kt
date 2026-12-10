@@ -2721,7 +2721,9 @@ private fun BrowserPageScreen(
                 }
             }
 
-            if (imeVisible && !ridesKeyboard) {
+            // The find bar's field brings its own close: a second "Done"
+            // there would only blur a page field that has no focus.
+            if (imeVisible && !ridesKeyboard && !state.findVisible) {
                 PageKeyboardDone(
                     bottomInset = imeHeight + 12.dp,
                     onClick = {

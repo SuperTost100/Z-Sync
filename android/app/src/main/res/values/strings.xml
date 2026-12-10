@@ -264,6 +264,7 @@
     <string name="browser_close_preview">Close preview</string>
     <string name="browser_preview">Preview</string>
     <string name="browser_close_menu">Close menu</string>
+    <string name="browser_show_spaces">Show spaces</string>
     <plurals name="browser_page_count">
         <item quantity="one">%d open page</item>
         <item quantity="other">%d open pages</item>
