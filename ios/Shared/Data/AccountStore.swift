@@ -61,6 +61,7 @@ enum AccountStore {
         lock.lock()
         generation += 1
         cachedCreds = nil
+        lastKeys = nil
         lock.unlock()
         storeInMemory(snapshot)
     }
@@ -124,6 +125,7 @@ enum AccountStore {
         generation += 1
         cachedSnapshot = nil
         cachedCreds = nil
+        lastKeys = nil
         lock.unlock()
         scrubLegacyFiles()
         secureStore.delete()
@@ -159,19 +161,26 @@ enum AccountStore {
     }
 
     static func connect() async throws -> SyncClient {
+        let session = try await syncSession()
+        return try await SyncClient(creds: session.creds, kB: session.kB, transport: transport)
+    }
+
+    /// The signed-in account's sync key and token-server credentials that are
+    /// still valid, fetched again when the cached ones are about to expire.
+    private static func syncSession() async throws -> (creds: TokenServerCreds, kB: Data, generation: Int) {
         let started = currentGeneration
         guard let account = load(), !account.isDemo else { throw SyncError.notSignedIn }
         let kB = try FxACrypto.unhex(account.kBHex)
 
         if let creds = loadCreds(), creds.expiresAt > Date().addingTimeInterval(45) {
-            return try await SyncClient(creds: creds, kB: kB, transport: transport)
+            return (creds, kB, started)
         }
 
         let fxa = FxAClient(transport: transport)
         let creds = try await fxa.syncCredentials(sessionToken: account.sessionTokenHex, kB: kB)
         // Signed out, or into another account, while the fetch ran: drop it.
         guard saveCreds(creds, ifGeneration: started) else { throw SyncError.notSignedIn }
-        return try await SyncClient(creds: creds, kB: kB, transport: transport)
+        return (creds, kB, started)
     }
 
     /// Runs `operation` with a connected client. When the storage server
@@ -198,6 +207,142 @@ enum AccountStore {
             reportIfSessionInvalid(error, generation: generation)
             throw error
         }
+    }
+
+    /// Like `withClient`, but `operation` first gets what
+    /// `GET /info/collections` reports, before anything else is read, so it
+    /// can tell whether the data it cached last time is still current (SPEC
+    /// §7 "Change check"). It reads through `StorageRead.read`, which fetches
+    /// `crypto/keys` only when it has to. A 401 runs `operation` once more
+    /// with fresh credentials, as in `withClient`, so it must only read.
+    static func withStorageRead<T>(
+        reusingKeys: Bool,
+        _ operation: (StorageRead) async throws -> T
+    ) async throws -> T {
+        let generation = currentGeneration
+        do {
+            do {
+                return try await operation(try await storageRead(reusingKeys: reusingKeys))
+            } catch SyncError.unauthorized {
+                invalidateCreds()
+                return try await operation(try await storageRead(reusingKeys: reusingKeys))
+            }
+        } catch {
+            reportIfSessionInvalid(error, generation: generation)
+            throw error
+        }
+    }
+
+    private static func storageRead(reusingKeys: Bool) async throws -> StorageRead {
+        let session = try await syncSession()
+        var times: SyncCollectionTimes?
+        do {
+            let modified = try await SyncClient.infoCollections(creds: session.creds, transport: transport)
+            times = SyncCollectionTimes(endpoint: session.creds.apiEndpoint, modified: modified)
+        } catch SyncError.unauthorized {
+            throw SyncError.unauthorized
+        } catch {
+            // The check is only a shortcut: without it everything is read.
+            os_log("AccountStore: info/collections failed; reading everything", log: .default, type: .info)
+        }
+        return StorageRead(
+            times: times,
+            creds: session.creds,
+            kB: session.kB,
+            generation: session.generation,
+            reusingKeys: reusingKeys
+        )
+    }
+
+    /// One read of the storage server, planned after `GET /info/collections`.
+    struct StorageRead {
+        /// What `GET /info/collections` reported before the read, or nil when
+        /// that request failed: then nothing can be known to be unchanged.
+        let times: SyncCollectionTimes?
+        fileprivate let creds: TokenServerCreds
+        fileprivate let kB: Data
+        fileprivate let generation: Int
+        fileprivate let reusingKeys: Bool
+
+        /// Runs `operation` with a client. With `reusingKeys`, the collection
+        /// keys of the last read are used again while `crypto` still shows
+        /// the time they were fetched under; a record that fails to decrypt
+        /// with them drops them and runs `operation` again with keys fetched
+        /// fresh, as a new client would. `operation` must only read.
+        func read<T>(_ operation: (SyncClient) async throws -> T) async throws -> T {
+            let cryptoTime = reusingKeys ? times?.modified["crypto"] : nil
+            if let cryptoTime, let kept = AccountStore.keptKeys(
+                generation: generation,
+                endpoint: creds.apiEndpoint,
+                cryptoTime: cryptoTime
+            ) {
+                let client = SyncClient(
+                    creds: creds,
+                    defaultKeys: kept.defaultKeys,
+                    collectionKeys: kept.collectionKeys,
+                    transport: AccountStore.transport
+                )
+                let result: Result<T, Error>
+                do {
+                    result = .success(try await operation(client))
+                } catch {
+                    result = .failure(error)
+                }
+                var keysFailed = await client.hadDecryptFailure
+                if case .failure(let error) = result, let sync = error as? SyncError, case .crypto = sync {
+                    keysFailed = true
+                }
+                if !keysFailed { return try result.get() }
+                AccountStore.dropKeptKeys()
+            }
+            let client = try await SyncClient(creds: creds, kB: kB, transport: AccountStore.transport)
+            if let cryptoTime {
+                let bundles = await client.keyBundles
+                AccountStore.keepKeys(KeptKeys(
+                    generation: generation,
+                    endpoint: creds.apiEndpoint,
+                    cryptoTime: cryptoTime,
+                    defaultKeys: bundles.defaultKeys,
+                    collectionKeys: bundles.collectionKeys
+                ))
+            }
+            return try await operation(client)
+        }
+    }
+
+    // MARK: - Kept collection keys (memory only)
+
+    /// Collection keys from the last checked read, tied to the sign-in, the
+    /// storage node and the `crypto` time they were fetched under. They are
+    /// kept in memory only, like the token-server credentials.
+    fileprivate struct KeptKeys {
+        let generation: Int
+        let endpoint: String
+        let cryptoTime: Double
+        let defaultKeys: SyncCrypto.KeyBundle
+        let collectionKeys: [String: SyncCrypto.KeyBundle]
+    }
+
+    private static var lastKeys: KeptKeys?
+
+    fileprivate static func keptKeys(generation: Int, endpoint: String, cryptoTime: Double) -> KeptKeys? {
+        lock.withLock {
+            guard let kept = lastKeys, kept.generation == generation, kept.endpoint == endpoint,
+                  kept.cryptoTime == cryptoTime else { return nil }
+            return kept
+        }
+    }
+
+    fileprivate static func keepKeys(_ kept: KeptKeys) {
+        lock.withLock {
+            // Signed out or switched accounts while the keys were fetched.
+            guard generation == kept.generation else { return }
+            lastKeys = kept
+        }
+    }
+
+    fileprivate static func dropKeptKeys() {
+        lock.withLock { lastKeys = nil }
     }
 
     /// Like `withClient`, but a 401 is *not* recovered by re-running the

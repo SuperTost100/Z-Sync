@@ -47,7 +47,7 @@ final class SyncTransportTests: XCTestCase {
     /// (SPEC §7.3). The loader fatalErrors loudly on drift; the explicit
     /// asserts below double-check.
     func testHTTPFixtureLoaderTracksDirectory() {
-        XCTAssertEqual(HTTPFixtures.all.count, 11, "recording list must track shared/contract/http")
+        XCTAssertEqual(HTTPFixtures.all.count, 12, "recording list must track shared/contract/http")
         for name in HTTPFixtures.all {
             let obj = HTTPFixtures.json(name)
             XCTAssertEqual(obj["contract"] as? Int, 1, name)
@@ -658,6 +658,384 @@ final class SyncTransportTests: XCTestCase {
         XCTAssertEqual(server.tokenServerCalls, 1, "the credentials stay cached across a republish")
     }
 
+    // MARK: - Change check (SPEC §7 "Change check")
+
+    /// `GET /info/collections` (recording `http-info-collections`): the
+    /// recorded path, and every collection's time read as a number.
+    func testInfoCollectionsReadsTheRecordedAnswer() async throws {
+        let response = HTTPFixtures.response("http-info-collections")
+        let body = try XCTUnwrap(response["body"] as? [String: Any])
+        let transport = FakeSyncTransport()
+        transport.stubs = [stub(response, body: jsonBody(body))]
+
+        let times = try await makeClient(transport: transport).infoCollections()
+
+        XCTAssertEqual(transport.requests.first?.method, "GET")
+        XCTAssertTrue(
+            transport.requests[0].url.absoluteString.hasSuffix(requestPath("http-info-collections")),
+            transport.requests[0].url.absoluteString
+        )
+        XCTAssertEqual(times, body.compactMapValues { ($0 as? NSNumber)?.doubleValue })
+        XCTAssertEqual(times["prefs"], 1_700_000_100.25)
+    }
+
+    /// The second quiet refresh of an unchanged account sends one request and
+    /// hands back the cached snapshot as it was.
+    func testQuietRefreshSkipsTheDownloadWhenNothingChanged() async throws {
+        let server = try installChangeCheckServer()
+        defer { restoreAccountStore() }
+
+        let first = try await SpacesSyncService.refreshIfChanged()
+        XCTAssertEqual(
+            server.storagePaths.sorted(),
+            ["/info/collections", "/storage/crypto/keys", "/storage/prefs", "/storage/spaces"]
+        )
+        server.clearLog()
+
+        let second = try await SpacesSyncService.refreshIfChanged()
+
+        XCTAssertEqual(server.storagePaths, ["/info/collections"])
+        XCTAssertEqual(second, first, "the cached snapshot comes back as it was, fetch time included")
+    }
+
+    /// A new time on any collection the snapshot is built from means a full
+    /// read. The keys are fetched again only when `crypto` changed.
+    func testQuietRefreshDownloadsWhenAnyCollectionChanged() async throws {
+        for changed in SpacesSyncService.snapshotCollections {
+            let server = try installChangeCheckServer()
+            _ = try await SpacesSyncService.refreshIfChanged()
+            server.bump(changed)
+            if changed == "spaces" { try server.seedSpace(name: "Renamed", keys: defaultKeys) }
+            server.clearLog()
+
+            let fresh = try await SpacesSyncService.refreshIfChanged()
+
+            XCTAssertTrue(server.storagePaths.contains("/storage/spaces"), changed)
+            XCTAssertTrue(server.storagePaths.contains("/storage/prefs"), changed)
+            XCTAssertEqual(
+                server.storagePaths.contains("/storage/crypto/keys"), changed == "crypto",
+                "\(changed): the keys are reused only while crypto is unchanged"
+            )
+            XCTAssertEqual(fresh.spaces.first?.name, changed == "spaces" ? "Renamed" : "Space", changed)
+            restoreAccountStore()
+        }
+    }
+
+    /// A failed, unreadable or incomplete answer is never taken as
+    /// "unchanged": the refresh reads everything, as it did before the check.
+    func testQuietRefreshDownloadsWhenTheCheckFails() async throws {
+        let cases: [(String, (ChangeCheckServer) -> Void)] = [
+            ("HTTP 500", { $0.answerInfo(status: 500, body: Data()) }),
+            ("not JSON", { $0.answerInfo(status: 200, body: Data("<html>".utf8)) }),
+            ("not an object", { $0.answerInfo(status: 200, body: Data("[1, 2]".utf8)) }),
+            ("prefs missing", { $0.hideFromInfo("prefs") }),
+            ("crypto missing", { $0.hideFromInfo("crypto") }),
+        ]
+        for (name, breakCheck) in cases {
+            let server = try installChangeCheckServer()
+            _ = try await SpacesSyncService.refreshIfChanged()
+            breakCheck(server)
+            server.clearLog()
+
+            let fresh = try await SpacesSyncService.refreshIfChanged()
+
+            XCTAssertTrue(server.storagePaths.contains("/storage/spaces"), name)
+            XCTAssertEqual(fresh.spaces.first?.name, "Space", name)
+            restoreAccountStore()
+        }
+    }
+
+    /// Signing out and in again (here into the same account) forgets the
+    /// remembered times and the kept keys, even with the old cache file left.
+    func testQuietRefreshDownloadsAfterSigningInAgain() async throws {
+        let server = try installChangeCheckServer()
+        defer { restoreAccountStore() }
+        _ = try await SpacesSyncService.refreshIfChanged()
+
+        AccountStore.clear()
+        try AccountStore.save(testAccount)
+        server.clearLog()
+        _ = try await SpacesSyncService.refreshIfChanged()
+
+        XCTAssertTrue(server.storagePaths.contains("/storage/spaces"))
+        XCTAssertTrue(server.storagePaths.contains("/storage/crypto/keys"), "kept keys belong to the old sign-in")
+    }
+
+    /// Any other cache write means the cache may no longer be what the check
+    /// read: a local edit, a full refresh, a sign-out, or a file the share
+    /// extension wrote with its own fetch time.
+    func testQuietRefreshDownloadsAfterTheCacheWasWritten() async throws {
+        let server = try installChangeCheckServer()
+        defer { restoreAccountStore() }
+        let writes: [(String, () async throws -> Void)] = [
+            ("local edit", {
+                let cached = try XCTUnwrap(SpacesSyncService.cachedSnapshot())
+                SpacesSyncService.cache(SpacesSyncEdits.renaming(id: "t1", staticLabel: "Work", in: cached))
+            }),
+            ("full refresh", { _ = try await SpacesSyncService.refresh() }),
+            ("sign-out cleanup", { SpacesSyncService.deleteCachedSnapshot() }),
+            ("share extension", {
+                var cached = try XCTUnwrap(SpacesSyncService.cachedSnapshot())
+                cached.fetchedAt = Date()
+                let url = AppGroup.container.appendingPathComponent("spaces-cache.json")
+                try JSONEncoder().encode(cached).write(to: url, options: .atomic)
+            }),
+        ]
+        for (name, write) in writes {
+            _ = try await SpacesSyncService.refreshIfChanged()
+            server.clearLog()
+            _ = try await SpacesSyncService.refreshIfChanged()
+            XCTAssertEqual(server.storagePaths, ["/info/collections"], "\(name): the check is armed")
+
+            try await write()
+            server.clearLog()
+            _ = try await SpacesSyncService.refreshIfChanged()
+
+            XCTAssertTrue(server.storagePaths.contains("/storage/spaces"), name)
+        }
+    }
+
+    /// Every write path of the app, end to end: after the write, the next
+    /// quiet refresh reads the server again and shows what it holds.
+    func testQuietRefreshAfterEachWritePathShowsTheServerState() async throws {
+        let server = try installChangeCheckServer()
+        SpacesSyncService.safeSyncEnabledOverride = true
+        defer {
+            SpacesSyncService.safeSyncEnabledOverride = nil
+            restoreAccountStore()
+        }
+        try server.seedSpace(name: "Space", children: ["t1", "t2", "f1"], keys: defaultKeys)
+        try server.seed("spaces", id: "f1", cleartext: [
+            "id": "f1", "kind": "folder",
+            "data": ["folderId": "f1", "workspaceUuid": "space-1", "children": [String]()],
+        ], keys: defaultKeys)
+        for id in ["t1", "t2"] {
+            try server.seed("spaces", id: id, cleartext: [
+                "id": id, "kind": "tab",
+                "data": ["tabId": id, "url": "https://\(id).example", "workspaceUuid": "space-1"],
+            ], keys: defaultKeys)
+        }
+        try server.seed("spaces", id: "n1", cleartext: [
+            "id": "n1", "kind": "tab",
+            "data": ["tabId": "n1", "url": "https://n1.example", "workspaceUuid": "space-1", "pinned": false],
+        ], keys: defaultKeys)
+
+        let writes: [(String, () async throws -> Void)] = [
+            ("rename", { try await SpacesSyncService.renameTab(id: "t1", label: "Work") }),
+            ("move", { try await SpacesSyncService.moveTab(id: "t1", toFolder: "f1", in: "space-1") }),
+            ("pin", { try await SpacesSyncService.pinTab(id: "n1", in: "space-1") }),
+            ("delete", { try await SpacesSyncService.deleteTab(id: "t2") }),
+            ("save a link", {
+                _ = try await SpacesSyncService.addTab(
+                    url: URL(string: "https://saved.example")!,
+                    title: "Saved",
+                    to: "space-1"
+                )
+            }),
+        ]
+        for (name, write) in writes {
+            _ = try await SpacesSyncService.refreshIfChanged()
+            let before = server.time(of: "spaces")
+            try await write()
+            XCTAssertNotEqual(server.time(of: "spaces"), before, "\(name) wrote to the server")
+            server.clearLog()
+
+            let fresh = try await SpacesSyncService.refreshIfChanged()
+
+            XCTAssertTrue(server.storagePaths.contains("/storage/spaces"), name)
+            let full = try await AccountStore.withClient { try await SpacesSyncService.loadSnapshot(client: $0) }
+            XCTAssertTrue(fresh.hasSameContent(as: full), "\(name): the refresh shows the server state")
+        }
+    }
+
+    /// The times are taken before the read: a change that lands while the
+    /// spaces are being read moves the time past the mark, so the next check
+    /// reads again instead of keeping the older snapshot.
+    func testQuietRefreshReadsAgainWhenTheServerChangedDuringTheRead() async throws {
+        let server = try installChangeCheckServer()
+        defer { restoreAccountStore() }
+        let keys = defaultKeys
+        server.afterSpacesRead { _ = try? server.seedSpace(name: "Moved on", keys: keys) }
+
+        let first = try await SpacesSyncService.refreshIfChanged()
+        XCTAssertEqual(first.spaces.first?.name, "Space", "the read saw the server before the change")
+        server.clearLog()
+
+        let second = try await SpacesSyncService.refreshIfChanged()
+
+        XCTAssertTrue(server.storagePaths.contains("/storage/spaces"))
+        XCTAssertEqual(second.spaces.first?.name, "Moved on")
+    }
+
+    /// A failed prefs read falls back to the default prefs. That snapshot
+    /// must not be kept by the check: the next quiet refresh reads again and
+    /// shows the synced prefs.
+    func testQuietRefreshReadsAgainAfterAFailedPrefsRead() async throws {
+        let server = try installChangeCheckServer()
+        defer { restoreAccountStore() }
+        server.failNextRead("/storage/prefs", status: 500)
+
+        let degraded = try await SpacesSyncService.refreshIfChanged()
+        XCTAssertEqual(degraded.normalTabsCapability, .absent, "the prefs read failed")
+        server.clearLog()
+
+        let healed = try await SpacesSyncService.refreshIfChanged()
+
+        XCTAssertTrue(server.storagePaths.contains("/storage/prefs"))
+        XCTAssertEqual(healed.normalTabsCapability, .enabled)
+    }
+
+    /// Records that fail to decrypt with the kept keys drop them: the read
+    /// runs again with `crypto/keys` fetched fresh, as a new client would.
+    func testQuietRefreshFetchesTheKeysAgainAfterADecryptFailure() async throws {
+        let server = try installChangeCheckServer()
+        defer { restoreAccountStore() }
+        _ = try await SpacesSyncService.refreshIfChanged()
+
+        // New keys under an unchanged `crypto` time, which only a broken
+        // client would leave behind; the records move to the new keys.
+        let newKeys = SyncCrypto.KeyBundle(
+            encryptionKey: Data(repeating: 0x55, count: 32),
+            hmacKey: Data(repeating: 0x66, count: 32)
+        )
+        server.setKeys(newKeys, bumpTime: false)
+        try server.seedSpace(name: "Rekeyed", keys: newKeys)
+        try server.seedPrefs(keys: newKeys)
+        server.clearLog()
+
+        let fresh = try await SpacesSyncService.refreshIfChanged()
+
+        XCTAssertEqual(fresh.spaces.first?.name, "Rekeyed")
+        XCTAssertEqual(server.storagePaths.filter { $0 == "/storage/crypto/keys" }.count, 1)
+        XCTAssertEqual(server.storagePaths.filter { $0 == "/storage/spaces" }.count, 2)
+
+        server.clearLog()
+        _ = try await SpacesSyncService.refreshIfChanged()
+        XCTAssertEqual(server.storagePaths, ["/info/collections"], "the read with fresh keys arms the check")
+    }
+
+    /// What a foreground costs, counted on the fake server (one space, one
+    /// prefs record, credentials already cached): a full read before this
+    /// change, one small request now when nothing changed.
+    func testQuietRefreshCostsOneRequestWhenNothingChanged() async throws {
+        let server = try installChangeCheckServer()
+        defer { restoreAccountStore() }
+        _ = try await AccountStore.connect()
+
+        server.clearLog()
+        _ = try await SpacesSyncService.refresh()
+        let fullRequests = server.storagePaths.count
+        let fullBytes = server.responseBytes
+
+        _ = try await SpacesSyncService.refreshIfChanged()
+        server.clearLog()
+        _ = try await SpacesSyncService.refreshIfChanged()
+
+        XCTAssertEqual(fullRequests, 3, "crypto/keys, spaces and prefs")
+        XCTAssertEqual(server.storagePaths.count, 1)
+        XCTAssertLessThan(server.responseBytes, fullBytes)
+    }
+
+    /// The bookmarks page coming on screen: one request while nothing
+    /// changed, a full read once the collection changed or another read
+    /// published the cache (a save's refresh, the share extension).
+    func testBookmarksCheckSkipsTheDownloadWhenNothingChanged() async throws {
+        let server = try installChangeCheckServer()
+        let cacheDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ChangeCheck-\(UUID().uuidString)", isDirectory: true)
+        BookmarksSyncService.cacheURLOverride = cacheDirectory.appendingPathComponent("cache.json")
+        BookmarksSyncService.clearCache()
+        defer {
+            BookmarksSyncService.clearCache()
+            BookmarksSyncService.cacheURLOverride = nil
+            try? FileManager.default.removeItem(at: cacheDirectory)
+            restoreAccountStore()
+        }
+        try server.seedBookmarks(["b1"], keys: defaultKeys)
+
+        let first = try await BookmarksSyncService.fetchTreeIfChanged()
+        server.clearLog()
+        let second = try await BookmarksSyncService.fetchTreeIfChanged()
+        XCTAssertEqual(server.storagePaths, ["/info/collections"])
+        XCTAssertEqual(second, first)
+
+        try server.seedBookmarks(["b1", "b2"], keys: defaultKeys)
+        server.clearLog()
+        let changed = try await BookmarksSyncService.fetchTreeIfChanged()
+        XCTAssertTrue(server.storagePaths.contains("/storage/bookmarks"))
+        XCTAssertNotEqual(changed, first)
+
+        _ = try await BookmarksSyncService.fetchTree()
+        server.clearLog()
+        _ = try await BookmarksSyncService.fetchTreeIfChanged()
+        XCTAssertTrue(server.storagePaths.contains("/storage/bookmarks"), "a full read drops the mark")
+
+        struct OtherProcessCache: Encodable {
+            let version: Int
+            let tree: [BookmarkNode]
+        }
+        try JSONEncoder().encode(OtherProcessCache(version: 3, tree: first))
+            .write(to: BookmarksSyncService.cacheURL, options: .atomic)
+        server.clearLog()
+        let afterOtherWrite = try await BookmarksSyncService.fetchTreeIfChanged()
+        XCTAssertTrue(server.storagePaths.contains("/storage/bookmarks"), "a file it did not write is read again")
+        XCTAssertEqual(afterOtherWrite, changed)
+
+        server.allowBookmarkWrites()
+        _ = try await BookmarksSyncService.add(url: "https://saved.example/", title: "Saved")
+        server.clearLog()
+        let afterSave = try await BookmarksSyncService.fetchTreeIfChanged()
+        XCTAssertTrue(server.storagePaths.contains("/storage/bookmarks"), "a save changes the collection's time")
+        XCTAssertTrue(containsURL("https://saved.example/", in: afterSave))
+
+        BookmarksSyncService.clearCache()
+        server.clearLog()
+        _ = try await BookmarksSyncService.fetchTreeIfChanged()
+        XCTAssertTrue(server.storagePaths.contains("/storage/bookmarks"), "clearing the cache drops the mark")
+    }
+
+    /// A bookmark that fails to decrypt is left out of the tree, and that
+    /// tree is not kept by the check.
+    func testBookmarksCheckReadsAgainAfterARecordFailedToDecrypt() async throws {
+        let server = try installChangeCheckServer()
+        let cacheDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ChangeCheck-\(UUID().uuidString)", isDirectory: true)
+        BookmarksSyncService.cacheURLOverride = cacheDirectory.appendingPathComponent("cache.json")
+        BookmarksSyncService.clearCache()
+        defer {
+            BookmarksSyncService.clearCache()
+            BookmarksSyncService.cacheURLOverride = nil
+            try? FileManager.default.removeItem(at: cacheDirectory)
+            restoreAccountStore()
+        }
+        try server.seedBookmarks(["b1"], keys: defaultKeys)
+        let otherKeys = SyncCrypto.KeyBundle(
+            encryptionKey: Data(repeating: 0x55, count: 32),
+            hmacKey: Data(repeating: 0x66, count: 32)
+        )
+        try server.seed("bookmarks", id: "broken", cleartext: [
+            "id": "broken", "type": "bookmark", "parentid": "mobile",
+        ], keys: otherKeys)
+
+        _ = try await BookmarksSyncService.fetchTreeIfChanged()
+        server.clearLog()
+        _ = try await BookmarksSyncService.fetchTreeIfChanged()
+
+        XCTAssertTrue(server.storagePaths.contains("/storage/bookmarks"))
+    }
+
+    private func containsURL(_ url: String, in nodes: [BookmarkNode]) -> Bool {
+        nodes.contains { $0.url == url || containsURL(url, in: $0.children) }
+    }
+
+    private func installChangeCheckServer() throws -> ChangeCheckServer {
+        let server = ChangeCheckServer(kB: accountKB, keys: defaultKeys)
+        try server.seedSpace(name: "Space", keys: defaultKeys)
+        try server.seedPrefs(keys: defaultKeys)
+        try installAccount(transport: server)
+        return server
+    }
+
     // MARK: - Helpers
 
     private let accountKB = Data(repeating: 0xAB, count: 32)
@@ -868,5 +1246,188 @@ final class FxAAndSyncServer: SyncHTTPTransport {
             if reject { return SyncHTTPResponse(statusCode: 401, headers: [:], body: Data()) }
         }
         return json([] as [Any])
+    }
+}
+
+/// A storage node for the change check (SPEC §7 "Change check"). FxA and the
+/// token server are answered by `FxAAndSyncServer`. Storage keeps records per
+/// collection, gives a collection a new time on every write, and answers
+/// `GET /info/collections` from those times. Every storage request is
+/// logged with the size of its response body. Locked, because a snapshot
+/// read fetches `spaces` and `prefs` at once.
+final class ChangeCheckServer: SyncHTTPTransport {
+    private let lock = NSLock()
+    private let auth: FxAAndSyncServer
+    private let syncKeys: SyncCrypto.KeyBundle
+    private var records: [String: [String: String]] = [:]
+    private var times: [String: Double] = [:]
+    private var clock = 1_700_000_000.0
+    private var log: [(path: String, bytes: Int)] = []
+    private var infoAnswer: (status: Int, body: Data)?
+    private var hiddenFromInfo: Set<String> = []
+    private var failingReads: [String: Int] = [:]
+    private var spacesReadHook: (() -> Void)?
+
+    init(kB: Data, keys: SyncCrypto.KeyBundle) {
+        auth = FxAAndSyncServer(kB: kB, storageKeys: keys)
+        syncKeys = SyncCrypto.syncKeyBundle(fromKB: kB)
+        setKeys(keys, bumpTime: true)
+    }
+
+    var storagePaths: [String] { lock.withLock { log.map(\.path) } }
+    var responseBytes: Int { lock.withLock { log.map(\.bytes).reduce(0, +) } }
+    func clearLog() { lock.withLock { log.removeAll() } }
+    func time(of collection: String) -> Double? { lock.withLock { times[collection] } }
+    func bump(_ collection: String) { lock.withLock { _ = tick(collection) } }
+    func answerInfo(status: Int, body: Data) { lock.withLock { infoAnswer = (status, body) } }
+    func hideFromInfo(_ collection: String) { lock.withLock { _ = hiddenFromInfo.insert(collection) } }
+    /// The next GET of `path` (a storage path like `/storage/prefs`) answers `status` with no body.
+    func failNextRead(_ path: String, status: Int) { lock.withLock { failingReads[path] = status } }
+    /// Runs once, right after the server answered `GET /storage/spaces`, outside its lock.
+    func afterSpacesRead(_ hook: @escaping () -> Void) { lock.withLock { spacesReadHook = hook } }
+
+    /// Stores `keys` in `crypto/keys`. `bumpTime: false` keeps the
+    /// collection's time, as a broken client could.
+    func setKeys(_ keys: SyncCrypto.KeyBundle, bumpTime: Bool) {
+        let bundle: [String: Any] = [
+            "default": [keys.encryptionKey.base64EncodedString(), keys.hmacKey.base64EncodedString()],
+            "collections": [:] as [String: Any],
+        ]
+        let payload = try! SyncCrypto.encryptBSO(
+            plaintext: try! JSONSerialization.data(withJSONObject: bundle),
+            keys: syncKeys
+        )
+        lock.withLock {
+            records["crypto", default: [:]]["keys"] = payload
+            if bumpTime || times["crypto"] == nil { _ = tick("crypto") }
+        }
+    }
+
+    func seed(_ collection: String, id: String, cleartext: [String: Any], keys: SyncCrypto.KeyBundle) throws {
+        let payload = try SyncCrypto.encryptBSO(
+            plaintext: try JSONSerialization.data(withJSONObject: cleartext),
+            keys: keys
+        )
+        lock.withLock {
+            records[collection, default: [:]][id] = payload
+            _ = tick(collection)
+        }
+    }
+
+    func seedSpace(name: String, children: [String] = [], keys: SyncCrypto.KeyBundle) throws {
+        try seed("spaces", id: "space-1", cleartext: [
+            "id": "space-1", "kind": "space",
+            "data": ["uuid": "space-1", "name": name, "children": children],
+        ], keys: keys)
+    }
+
+    func seedPrefs(keys: SyncCrypto.KeyBundle) throws {
+        try seed("prefs", id: "prefs", cleartext: [
+            "id": "prefs",
+            "value": [SpacesSyncService.normalTabsPrefKey: true],
+        ], keys: keys)
+    }
+
+    /// The `mobile` folder holding one bookmark per id.
+    func seedBookmarks(_ ids: [String], keys: SyncCrypto.KeyBundle) throws {
+        try seed("bookmarks", id: "mobile", cleartext: [
+            "id": "mobile", "type": "folder", "parentid": "places", "parentName": "",
+            "title": "mobile", "children": ids, "dateAdded": 30,
+        ], keys: keys)
+        for id in ids {
+            try seed("bookmarks", id: id, cleartext: [
+                "id": id, "type": "bookmark", "parentid": "mobile", "parentName": "mobile",
+                "title": id, "bmkUri": "https://\(id).example/", "dateAdded": 40,
+            ], keys: keys)
+        }
+    }
+
+    /// A plain `meta/global` record that lets the app write bookmarks.
+    func allowBookmarkWrites() {
+        let payload = #"{"storageVersion":5,"engines":{"bookmarks":{"version":2}}}"#
+        lock.withLock {
+            records["meta", default: [:]]["global"] = payload
+            _ = tick("meta")
+        }
+    }
+
+    func send(_ request: SyncHTTPRequest) async throws -> SyncHTTPResponse {
+        guard request.url.host == "sync.example.com" else { return try await auth.send(request) }
+        var path = request.url.path
+        let endpointPath = "/1.0/sync/1.5"
+        if path.hasPrefix(endpointPath) { path.removeFirst(endpointPath.count) }
+        let (response, hook) = lock.withLock { () -> (SyncHTTPResponse, (() -> Void)?) in
+            let failure = request.method == "GET" ? failingReads.removeValue(forKey: path) : nil
+            let response = failure.map { SyncHTTPResponse(statusCode: $0, headers: [:], body: Data()) }
+                ?? answer(request, path: path)
+            log.append((path, response.body.count))
+            guard request.method == "GET", path == "/storage/spaces" else { return (response, nil) }
+            defer { spacesReadHook = nil }
+            return (response, spacesReadHook)
+        }
+        hook?()
+        return response
+    }
+
+    /// Called with the lock held.
+    private func tick(_ collection: String) -> Double {
+        clock += 1
+        times[collection] = clock
+        return clock
+    }
+
+    /// Called with the lock held.
+    private func answer(_ request: SyncHTTPRequest, path: String) -> SyncHTTPResponse {
+        func json(_ object: Any, modified: Double?) -> SyncHTTPResponse {
+            SyncHTTPResponse(
+                statusCode: 200,
+                headers: modified.map { ["x-last-modified": String(format: "%.2f", $0)] } ?? [:],
+                body: (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
+            )
+        }
+        let missing = SyncHTTPResponse(statusCode: 404, headers: [:], body: Data())
+        if path == "/info/collections" {
+            if let infoAnswer {
+                return SyncHTTPResponse(statusCode: infoAnswer.status, headers: [:], body: infoAnswer.body)
+            }
+            return json(times.filter { !hiddenFromInfo.contains($0.key) }, modified: times.values.max())
+        }
+        let parts = path.split(separator: "/").map(String.init)
+        guard parts.count >= 2, parts[0] == "storage" else { return missing }
+        let collection = parts[1]
+        switch (request.method, parts.count) {
+        case ("GET", 2):
+            let list = (records[collection] ?? [:]).sorted { $0.key < $1.key }
+                .map { ["id": $0.key, "payload": $0.value] }
+            return json(list, modified: times[collection] ?? 0)
+        case ("GET", 3):
+            guard let payload = records[collection]?[parts[2]] else { return missing }
+            return json(["id": parts[2], "payload": payload], modified: times[collection])
+        case ("PUT", 3):
+            guard let body = request.body,
+                  let bso = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+                  let payload = bso["payload"] as? String
+            else { return SyncHTTPResponse(statusCode: 400, headers: [:], body: Data()) }
+            records[collection, default: [:]][parts[2]] = payload
+            let modified = tick(collection)
+            return SyncHTTPResponse(
+                statusCode: 200,
+                headers: ["x-last-modified": String(format: "%.2f", modified)],
+                body: Data()
+            )
+        case ("POST", 2):
+            let list = request.body.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [[String: Any]] } ?? []
+            var success: [String] = []
+            for bso in list {
+                guard let id = bso["id"] as? String, let payload = bso["payload"] as? String else { continue }
+                records[collection, default: [:]][id] = payload
+                success.append(id)
+            }
+            let modified = tick(collection)
+            let outcome: [String: Any] = ["modified": modified, "success": success, "failed": [:] as [String: Any]]
+            return json(outcome, modified: modified)
+        default:
+            return missing
+        }
     }
 }

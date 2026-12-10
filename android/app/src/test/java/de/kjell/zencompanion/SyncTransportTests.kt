@@ -52,7 +52,7 @@ class SyncTransportTests {
 
     @Test
     fun httpRecordingsDoNotDrift() {
-        assertEquals(11, HttpFixtures.allRecordingNames.size)
+        assertEquals(12, HttpFixtures.allRecordingNames.size)
         for (name in HttpFixtures.allRecordingNames) {
             HttpFixtures.json(name)
             HttpFixtures.data(name)
@@ -158,6 +158,29 @@ class SyncTransportTests {
         assertEquals(setOf("User-Agent", "Authorization"), request.headers.keys)
         assertTrue(request.headers.getValue("Authorization").startsWith("Hawk "))
         assertFalse(request.headers.keys.any { it.equals("X-If-Unmodified-Since", ignoreCase = true) })
+    }
+
+    /** `GET /info/collections` (recording `http-info-collections`): every collection's time read as a number. */
+    @Test
+    fun infoCollectionsReadsTheRecordedAnswer() {
+        val fake = FakeHttpTransport()
+        fake.enqueue(fixtureResponse("http-info-collections"))
+
+        val times = client(fake).infoCollections()
+
+        val request = fake.requests.single()
+        assertEquals("GET", request.method)
+        assertEquals(HttpFixtures.request("http-info-collections").getString("path"), request.url.file)
+        assertEquals(
+            mapOf(
+                "bookmarks" to 1_700_000_300.0,
+                "crypto" to 1_700_000_000.0,
+                "meta" to 1_700_000_000.0,
+                "prefs" to 1_700_000_100.25,
+                "spaces" to 1_700_000_200.5,
+            ),
+            times,
+        )
     }
 
     @Test

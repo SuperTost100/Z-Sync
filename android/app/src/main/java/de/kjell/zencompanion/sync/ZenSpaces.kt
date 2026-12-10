@@ -290,7 +290,7 @@ object ZenSpaces {
      * Provider metadata of a live folder (SPEC §3.5.1). Zen syncs only how the
      * folder is generated; the generated items are never part of the collection.
      */
-    class ZenLiveFolder(
+    data class ZenLiveFolder(
         /** Provider id, e.g. `rss` or `github`. Unknown ids are kept. */
         val type: String?,
         /** `state.url`, only when it is an absolute http(s) URL with a host. */
@@ -409,6 +409,9 @@ object ZenSpaces {
             this(spaces, emptyMap(), 0L)
 
         fun space(id: String): ZenSpace? = spaces.firstOrNull { it.id == id }
+
+        /** Equal in everything but [fetchedAtMillis], so showing [other] instead would change nothing on screen. */
+        fun hasSameContent(other: ZenSnapshot): Boolean = this == other.copy(fetchedAtMillis = fetchedAtMillis)
 
         /**
          * True when the home screen has anything to show: a pinned tab (incl.

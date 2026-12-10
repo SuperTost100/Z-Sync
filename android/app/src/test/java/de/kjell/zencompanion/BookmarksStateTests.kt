@@ -913,6 +913,38 @@ class BookmarksStateTests {
         }
     }
 
+    /** The page coming on screen asks whether anything changed; pull to refresh reads everything. */
+    @Test
+    fun appearingChecksForChangesWhilePullReadsEverything() = runBlocking {
+        val server = ChangeCheckServer(testAccountKb, testStorageKeys())
+        server.seedBookmarks(listOf("b1"), testStorageKeys())
+        previousAuth = AccountStore.authTransport
+        previousSync = AccountStore.syncTransport
+        signInForTests(context, server)
+        BookmarksSyncService.clearCache(context)
+
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val state = BookmarksState(context, scope, BookmarksSource.ZEN, Dispatchers.IO)
+        try {
+            state.start()
+            state.refresh(onlyIfChanged = true)
+            awaitUntil("the tree") { state.state.value.tree.isNotEmpty() && !state.state.value.loading }
+
+            server.clearLog()
+            state.refresh(onlyIfChanged = true)
+            awaitUntil("the check") { !state.state.value.loading }
+            assertEquals(listOf("/info/collections"), server.storagePaths)
+
+            server.clearLog()
+            state.refresh()
+            awaitUntil("the pull") { !state.state.value.loading }
+            assertTrue("/storage/bookmarks" in server.storagePaths)
+        } finally {
+            scope.cancel()
+            BookmarksSyncService.clearCache(context)
+        }
+    }
+
     /** Waits for [condition] on the coroutines' own threads, failing after 5 s. */
     private fun awaitUntil(what: String, condition: () -> Boolean) {
         val deadline = System.currentTimeMillis() + 5_000

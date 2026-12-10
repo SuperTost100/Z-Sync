@@ -211,7 +211,7 @@ internal fun BookmarksPage(
     val activeNow by rememberUpdatedState(isActive)
     LaunchedEffect(holder, isActive) {
         holder.setActive(isActive)
-        if (isActive) holder.refresh()
+        if (isActive) holder.refresh(onlyIfChanged = true)
     }
 
     // Coming back to the screen re-reads the source: the share sheet may
@@ -219,7 +219,7 @@ internal fun BookmarksPage(
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, holder) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && activeNow) holder.refresh()
+            if (event == Lifecycle.Event.ON_RESUME && activeNow) holder.refresh(onlyIfChanged = true)
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }

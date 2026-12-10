@@ -112,11 +112,18 @@ protocol SpacesRepository {
     func cachedSnapshot() -> ZenSnapshot?
     func cache(_ snapshot: ZenSnapshot)
     func refresh() async throws -> ZenSnapshot
+    /// The quiet foreground refresh: the cached snapshot when the server
+    /// shows nothing changed since it was read, otherwise `refresh()`.
+    func refreshIfChanged() async throws -> ZenSnapshot
     func deleteCachedSnapshot()
     func deleteTab(id: String) async throws
     func renameTab(id: String, label: String) async throws
     func moveTab(id: String, toFolder folderId: String?, in spaceId: String) async throws
     func pinTab(id: String, in spaceId: String) async throws
+}
+
+extension SpacesRepository {
+    func refreshIfChanged() async throws -> ZenSnapshot { try await refresh() }
 }
 
 struct LiveSpacesRepository: SpacesRepository {
@@ -125,6 +132,7 @@ struct LiveSpacesRepository: SpacesRepository {
     func cachedSnapshot() -> ZenSnapshot? { SpacesSyncService.cachedSnapshot() }
     func cache(_ snapshot: ZenSnapshot) { SpacesSyncService.cache(snapshot) }
     func refresh() async throws -> ZenSnapshot { try await SpacesSyncService.refresh() }
+    func refreshIfChanged() async throws -> ZenSnapshot { try await SpacesSyncService.refreshIfChanged() }
     func deleteCachedSnapshot() { SpacesSyncService.deleteCachedSnapshot() }
     func deleteTab(id: String) async throws { try await SpacesSyncService.deleteTab(id: id) }
     func renameTab(id: String, label: String) async throws {

@@ -74,11 +74,41 @@ object BookmarksSyncService {
         }
     }
 
+    /** Collections a tree is built from: the records and their keys. */
+    val treeCollections = listOf(COLLECTION, "crypto")
+
+    /**
+     * The page's refresh when it comes on screen. It asks
+     * `GET /info/collections` first and returns the cached tree when
+     * `bookmarks` and `crypto` still show the times it was read under (SPEC §7
+     * "Change check"). Anything else is [fetchTree]: a failed or incomplete
+     * answer, a changed time, a cache written since, another sign-in or
+     * storage node.
+     */
+    suspend fun fetchTreeIfChanged(context: Context): List<BookmarkNode> {
+        if (AccountStore.isDemo(context)) return DemoCatalog.bookmarks.tree()
+        val generation = cacheGeneration.get()
+        val signIn = AccountStore.currentGeneration
+        val account = accountUid(context)
+        return AccountStore.withStorageRead(context, reusingKeys = false) { storage ->
+            val times = storage.times?.only(treeCollections)
+            times?.let { treeReadAt(it, generation, signIn) }
+                ?: storage.read { client -> fetchTree(client, context, generation, account, times, signIn) }
+        }
+    }
+
+    /**
+     * [readAt] and [readAtSignIn] are what `GET /info/collections` reported
+     * before this read and the sign-in it started under. Given both, the
+     * published tree is marked for [fetchTreeIfChanged].
+     */
     suspend fun fetchTree(
         client: SyncClient,
         context: Context? = null,
         capturedGeneration: Long? = null,
         capturedAccount: String? = null,
+        readAt: SyncCollectionTimes? = null,
+        readAtSignIn: Int? = null,
     ): List<BookmarkNode> =
         withContext(Dispatchers.IO) {
             // Captured before the network: a sign-out clears the cache while this
@@ -97,11 +127,18 @@ object BookmarksSyncService {
                 runCatching { client.decryptRecord(COLLECTION, record) }.getOrNull()
             }
             val tree = ZenBookmarksTree.build(cleartexts)
+            // A tree missing a record that failed to decrypt is published
+            // unmarked, so the next check reads again.
+            val mark = if (readAt != null && readAtSignIn != null && !client.hadIncompleteRead) {
+                CheckedRead(tree, generation, readAtSignIn, readAt)
+            } else {
+                null
+            }
             if (context != null) {
                 beforeCachePublish?.invoke()
                 // The version the read observed decides which overlapping read
                 // owns the cache (see `supersedesCache`).
-                cache(context, tree, generation, account, readId, cacheVersion(read.lastModified))
+                cache(context, tree, generation, account, readId, cacheVersion(read.lastModified), mark)
                 afterCachePublish?.invoke()
             }
             tree
@@ -510,6 +547,30 @@ object BookmarksSyncService {
     private val cacheLock = Any()
 
     /**
+     * What `GET /info/collections` reported before the cached tree was read,
+     * with that tree, when [fetchTreeIfChanged] published it. Memory only.
+     * Every other publication and [clearCache] replace it. Guarded by [cacheLock].
+     */
+    private class CheckedRead(
+        val tree: List<BookmarkNode>,
+        val generation: Long,
+        val signIn: Int,
+        val times: SyncCollectionTimes,
+    )
+
+    private var checkedRead: CheckedRead? = null
+
+    /** The cached tree, only when it was read under exactly [times] during this sign-in. */
+    private fun treeReadAt(times: SyncCollectionTimes, generation: Long, signIn: Int): List<BookmarkNode>? =
+        synchronized(cacheLock) {
+            val read = checkedRead ?: return null
+            val current = generation == cacheGeneration.get() && AccountStore.isCurrent(signIn)
+            read.tree.takeIf {
+                current && read.generation == generation && read.signIn == signIn && read.times == times
+            }
+        }
+
+    /**
      * True when a read that observed [version] supersedes the cached tree.
      *
      * The observed collection version decides first: a read that restarted its
@@ -555,6 +616,7 @@ object BookmarksSyncService {
             // reject them.
             cachedReadId.set(0)
             cachedVersion = null
+            checkedRead = null
         }
     }
 
@@ -579,6 +641,7 @@ object BookmarksSyncService {
         account: String?,
         readId: Long,
         version: Double?,
+        mark: CheckedRead?,
     ) {
         synchronized(cacheLock) {
             if (generation != cacheGeneration.get()) return
@@ -600,6 +663,7 @@ object BookmarksSyncService {
             if (!written) return
             cachedReadId.set(readId)
             cachedVersion = version
+            checkedRead = mark
         }
     }
 }

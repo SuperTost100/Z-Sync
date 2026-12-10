@@ -837,6 +837,14 @@ struct ZenSnapshot: Equatable, Codable {
 
     static let empty = ZenSnapshot(spaces: [], fetchedAt: .distantPast)
 
+    /// Equal in everything but `fetchedAt`, so showing `other` instead would
+    /// change nothing on screen.
+    func hasSameContent(as other: ZenSnapshot) -> Bool {
+        var other = other
+        other.fetchedAt = fetchedAt
+        return self == other
+    }
+
     init(
         spaces: [ZenSpace],
         essentials: [String: [ZenTab]] = [:],

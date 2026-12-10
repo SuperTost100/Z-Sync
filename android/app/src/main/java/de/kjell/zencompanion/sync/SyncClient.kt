@@ -15,6 +15,27 @@ data class CollectionRead(
     val lastModified: String?,
 )
 
+/**
+ * What `GET /info/collections` reported on one storage node: each
+ * collection's last-modified time. It is only ever compared with another
+ * answer to the same request, so both sides come from the same parser.
+ */
+data class SyncCollectionTimes(
+    /** The token server's `api_endpoint`: one Sync user on one storage node. */
+    val endpoint: String,
+    val modified: Map<String, Double>,
+) {
+    /**
+     * The times of [collections] alone, or null when one of them is missing:
+     * a collection the answer does not list is never taken as unchanged.
+     */
+    fun only(collections: List<String>): SyncCollectionTimes? {
+        val picked = linkedMapOf<String, Double>()
+        for (name in collections) picked[name] = modified[name] ?: return null
+        return SyncCollectionTimes(endpoint, picked)
+    }
+}
+
 /** Outcome of a conditional single-record PUT. */
 sealed class PutOutcome {
     object Applied : PutOutcome()
@@ -81,15 +102,32 @@ class SyncClient internal constructor(
     fun keys(forCollection: String): SyncCrypto.KeyBundle =
         collectionKeys[forCollection] ?: defaultKeys
 
+    /** The key bundles this client decrypts with, so a later read can reuse them. */
+    internal val keyBundles: Pair<SyncCrypto.KeyBundle, Map<String, SyncCrypto.KeyBundle>>
+        get() = defaultKeys to collectionKeys
+
+    /** True once a record failed to decrypt with this client's keys. */
+    @Volatile
+    var hadDecryptFailure = false
+        private set
+
+    /**
+     * True once a read on this client lost data: a [getRecords] request
+     * failed or stopped before the last page, or a record could not be
+     * decrypted or parsed. A caller that skips such a loss must not treat its
+     * result as a full copy of the server.
+     */
+    @Volatile
+    var hadIncompleteRead = false
+        private set
+
     fun infoCollections(): Map<String, Double> {
         val obj = requestJSONObject(method = "GET", path = "/info/collections")
         val out = linkedMapOf<String, Double>()
         for (key in obj.keys()) {
-            when (val v = obj.opt(key)) {
-                is Double -> out[key] = v
-                is Int -> out[key] = v.toDouble()
-                is Long -> out[key] = v.toDouble()
-            }
+            // org.json hands back Double, Integer, Long or BigDecimal.
+            val v = obj.opt(key)
+            if (v is Number) out[key] = v.toDouble()
         }
         return out
     }
@@ -108,18 +146,30 @@ class SyncClient internal constructor(
         val records = mutableListOf<JSONObject>()
         var offset: String? = null
         var pages = 0
-        while (pages < 50) {
-            var path = "/storage/$collection?full=1&limit=2500"
-            if (!offset.isNullOrEmpty()) {
-                path += "&offset=" + encodeUnreserved(offset)
+        // True once the server says there is nothing more to read.
+        var complete = false
+        try {
+            while (pages < 50) {
+                var path = "/storage/$collection?full=1&limit=2500"
+                if (!offset.isNullOrEmpty()) {
+                    path += "&offset=" + encodeUnreserved(offset)
+                }
+                val result = requestPage(path)
+                records += result.page
+                pages++
+                if (result.nextOffset.isNullOrEmpty()) {
+                    complete = true
+                    break
+                }
+                // Stop unless the server signals a next page AND delivered content.
+                if (result.page.isEmpty() || result.nextOffset == offset) break
+                offset = result.nextOffset
             }
-            val result = requestPage(path)
-            records += result.page
-            pages++
-            // Stop unless the server signals a next page AND delivered content.
-            if (result.nextOffset.isNullOrEmpty() || result.page.isEmpty() || result.nextOffset == offset) break
-            offset = result.nextOffset
+        } catch (e: Exception) {
+            hadIncompleteRead = true
+            throw e
         }
+        if (!complete) hadIncompleteRead = true
         return records
     }
 
@@ -205,8 +255,19 @@ class SyncClient internal constructor(
             if (requirePayload) throw SyncError.IncompleteRead
             return JSONObject()
         }
-        val data = SyncCrypto.decryptBSO(payloadJSON = payload, keys = keys(collection))
-        return JSONObject(String(data, Charsets.UTF_8))
+        val data = try {
+            SyncCrypto.decryptBSO(payloadJSON = payload, keys = keys(collection))
+        } catch (e: Exception) {
+            hadDecryptFailure = true
+            hadIncompleteRead = true
+            throw e
+        }
+        return try {
+            JSONObject(String(data, Charsets.UTF_8))
+        } catch (e: Exception) {
+            hadIncompleteRead = true
+            throw e
+        }
     }
 
     fun putRecord(collection: String, id: String, obj: JSONObject) {
@@ -501,6 +562,17 @@ class SyncClient internal constructor(
     }
 
     companion object {
+        /**
+         * `GET /info/collections`: every collection that holds data, with its
+         * last-modified time. It needs the credentials only, so a refresh can
+         * ask before it fetches the collection keys. The client made for it
+         * holds no real keys and never decrypts.
+         */
+        fun infoCollections(creds: TokenServerCreds, transport: SyncHttpTransport): Map<String, Double> {
+            val unused = SyncCrypto.KeyBundle(ByteArray(32), ByteArray(32))
+            return SyncClient(creds, unused, emptyMap(), transport).infoCollections()
+        }
+
         /**
          * BSO ids are opaque server-side strings; Zen's spaces engine uses
          * braced UUIDs (`{…}`). Braces are not valid raw in a URL, so

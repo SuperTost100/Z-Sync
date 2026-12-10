@@ -465,6 +465,22 @@ the previous one (stuck-token guard).
 `{"payload": "<envelope JSON string>"}` where the payload is the §4 envelope string
 for the encrypted cleartext record. Deletes PUT a tombstone cleartext (§2).
 
+**Change check.** A refresh that only keeps cached data current (the app coming back
+to the foreground, a bookmarks page coming on screen) MAY first send
+`GET /info/collections`. A 200 answer is a plain JSON object that maps each collection
+holding data to its last-modified time in seconds, and leaves out a collection without
+data (`http-info-collections`). The client keeps its cached data only when it
+read that data after an earlier answer from the same `api_endpoint` and every
+collection the data is built from shows the same time in both answers: `spaces`,
+`prefs` and `crypto` for the spaces snapshot, `bookmarks` and `crypto` for the
+bookmarks tree. A failed request, a body that is not an object, or a collection
+missing from either answer means a full read. Data built from a read that lost
+anything (a collection request that failed or stopped before its last page, a record
+that failed to decrypt) is never kept this way. A client MAY keep its collection keys
+while `crypto` shows the same time, and MUST fetch `crypto/keys` again after any
+record fails to decrypt with them. How a client remembers the times is
+non-contractual (§8).
+
 **Collection keys bootstrap.** `GET /storage/crypto/keys`. If it has no `payload`,
 create it with `PUT /storage/crypto/keys` carrying an envelope for
 `{"default": [<encB64>, <hmacB64>], "collections": {…}}` with fresh random 32-byte
@@ -1131,6 +1147,12 @@ fixtures, but fixtures do not pin them and future work SHOULD remove them:
 ---
 
 ## 11. Changelog
+
+- **2026-12-10 — Change check.** §7 describes the optional `GET /info/collections`
+  request a client sends before a refresh that only keeps cached data current, and
+  when the cached data and collection keys may be kept. Data from a read that lost a
+  request or a record is never kept. Added recording `http-info-collections`.
+  Contract-Version stays 1: the wire format is unchanged.
 
 - **2026-12-08 — A synthetic `unfiled` root is never a destination; "alone" is the
   target record.** §7.6 tree rule 3 now requires the display-only `unfiled` root to

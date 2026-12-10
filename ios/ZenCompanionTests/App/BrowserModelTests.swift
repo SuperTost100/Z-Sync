@@ -1,3 +1,4 @@
+import Observation
 import XCTest
 
 @testable import ZenCompanion
@@ -301,6 +302,51 @@ final class BrowserModelTests: XCTestCase {
         await model.reloadQuietly()
 
         XCTAssertNil(model.loadError, "a successful foreground refresh must clear the line")
+    }
+
+    /// Coming back to the foreground with spaces on screen asks only whether
+    /// anything changed; pull to refresh still reads everything.
+    func testForegroundRefreshChecksForChangesAndPullReadsEverything() async {
+        let repo = FakeSpacesRepository()
+        repo.refreshResult = .success(snapshot(["a"]))
+        let model = makeModel(repo)
+        model.snapshot = snapshot(["a"])
+
+        await model.sceneBecameActive()
+        XCTAssertEqual(repo.quietRefreshCount, 1)
+
+        await model.manualRefresh()
+        XCTAssertEqual(repo.quietRefreshCount, 1, "pull to refresh is a full read")
+        XCTAssertEqual(repo.refreshCount, 2)
+    }
+
+    /// A refresh that brings back the same spaces, with only a newer fetch
+    /// time, leaves the published snapshot alone, so nothing redraws. A
+    /// changed snapshot is published.
+    func testRefreshKeepsAnEqualSnapshotAndPublishesAChangedOne() async {
+        final class Flag: @unchecked Sendable { var raised = false }
+        let repo = FakeSpacesRepository()
+        let model = makeModel(repo)
+        model.snapshot = snapshot(["a"])
+        var later = snapshot(["a"])
+        later.fetchedAt = Date(timeIntervalSince1970: 60)
+        repo.refreshResult = .success(later)
+
+        let reloads: [() async -> Void] = [{ await model.reloadQuietly() }, { await model.reload() }]
+        for reload in reloads {
+            let published = Flag()
+            withObservationTracking { _ = model.snapshot } onChange: { published.raised = true }
+            await reload()
+            XCTAssertFalse(published.raised, "an equal snapshot must not be published again")
+            XCTAssertEqual(model.snapshot.fetchedAt, Date(timeIntervalSince1970: 0))
+        }
+
+        repo.refreshResult = .success(snapshot(["a", "b"]))
+        let published = Flag()
+        withObservationTracking { _ = model.snapshot } onChange: { published.raised = true }
+        await model.reloadQuietly()
+        XCTAssertTrue(published.raised)
+        XCTAssertEqual(model.snapshot.spaces.map(\.id), ["a", "b"])
     }
 
     /// A failed delete says so in the status line instead of failing silently.
@@ -821,6 +867,15 @@ private final class FakeSpacesRepository: SpacesRepository {
             }
         }
         return try refreshResult.get()
+    }
+
+    /// Counts the quiet foreground refreshes; each one is also counted as a
+    /// refresh, since the fake answers both the same way.
+    private(set) var quietRefreshCount = 0
+
+    func refreshIfChanged() async throws -> ZenCompanion.ZenSnapshot {
+        quietRefreshCount += 1
+        return try await refresh()
     }
 
     func deleteCachedSnapshot() { cached = nil }

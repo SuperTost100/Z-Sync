@@ -512,7 +512,7 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> {
-                    viewModel.reload()
+                    viewModel.reload(onlyIfChanged = true)
                     viewModel.appCameToForeground()
                     pages.closeExpired()
                 }

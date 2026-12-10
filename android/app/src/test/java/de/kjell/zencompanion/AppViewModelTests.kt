@@ -53,6 +53,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -339,6 +340,62 @@ class AppViewModelTests {
         browser.refreshGate?.complete(Unit)
         advanceUntilIdle()
         assertEquals(2, browser.refreshCalls)
+    }
+
+    @Test
+    fun foregroundReloadChecksForChangesOnlyWithSpacesOnScreen() = runTest(mainDispatcherRule.testDispatcher) {
+        val browser = FakeBrowserRepository()
+        val vm = newViewModel(browser = browser)
+        vm.completeSignIn(snapshot())
+        advanceUntilIdle()
+
+        // Nothing on screen yet: the foreground reads everything.
+        vm.reload(onlyIfChanged = true)
+        advanceUntilIdle()
+        assertEquals(0, browser.checkedRefreshCalls)
+
+        browser.snapshot = snapshotWithPinnedTab()
+        vm.reload()
+        advanceUntilIdle()
+        vm.reload(onlyIfChanged = true)
+        advanceUntilIdle()
+        assertEquals(1, browser.checkedRefreshCalls)
+
+        // Pull to refresh and a write's stale signal still read everything.
+        vm.refresh()
+        advanceUntilIdle()
+        vm.reload()
+        advanceUntilIdle()
+        assertEquals(1, browser.checkedRefreshCalls)
+    }
+
+    @Test
+    fun reloadKeepsAnEqualSnapshotAndPublishesAChangedOne() = runTest(mainDispatcherRule.testDispatcher) {
+        val browser = FakeBrowserRepository(snapshot = snapshotWithPinnedTab())
+        val vm = newViewModel(browser = browser)
+        vm.completeSignIn(snapshot())
+        advanceUntilIdle()
+        val shown = vm.browser.value.snapshot
+        var published = 0
+        backgroundScope.launch { vm.browser.collect { published++ } }
+        runCurrent()
+        published = 0
+
+        // Fetched again with nothing changed: only the fetch time differs.
+        browser.snapshot = shown.copy(fetchedAtMillis = shown.fetchedAtMillis + 60_000)
+        vm.reload(onlyIfChanged = true)
+        advanceUntilIdle()
+        runCurrent()
+        assertSame(shown, vm.browser.value.snapshot)
+        assertEquals("nothing new reached the screen", 0, published)
+
+        val renamed = shown.copy(spaces = shown.spaces.map { it.copy(name = "Renamed") })
+        browser.snapshot = renamed
+        vm.reload(onlyIfChanged = true)
+        advanceUntilIdle()
+        runCurrent()
+        assertEquals(renamed, vm.browser.value.snapshot)
+        assertTrue(published > 0)
     }
 
     @Test
@@ -1100,6 +1157,14 @@ private class FakeBrowserRepository(
         refreshGate?.await()
         if (refreshFailures.isNotEmpty()) throw refreshFailures.removeAt(0)
         return snapshot ?: ZenSpaces.ZenSnapshot(emptyList())
+    }
+
+    /** Foreground refreshes that asked whether anything changed; each also counts in [refreshCalls]. */
+    var checkedRefreshCalls = 0
+
+    override suspend fun refreshIfChanged(): ZenSpaces.ZenSnapshot {
+        checkedRefreshCalls++
+        return refresh()
     }
 
     override suspend fun addTab(

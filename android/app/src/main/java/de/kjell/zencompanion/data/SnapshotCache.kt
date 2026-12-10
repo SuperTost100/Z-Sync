@@ -1,6 +1,7 @@
 package de.kjell.zencompanion.data
 
 import android.content.Context
+import de.kjell.zencompanion.sync.SyncCollectionTimes
 import de.kjell.zencompanion.sync.ZenSpaces
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -76,28 +77,70 @@ object SnapshotCache {
             memorySnapshot ?: contextOrNull?.let { cachedSnapshot(it) }?.also { memorySnapshot = it }
         }
 
+    /**
+     * What `GET /info/collections` reported before [snapshot] was read, when
+     * [SpacesSyncService.refreshIfChanged] cached it. Memory only. Any other
+     * cache write replaces [memorySnapshot], and the check needs that exact
+     * object, so every other write makes the next check read again.
+     */
+    private class CheckedRead(
+        val snapshot: ZenSpaces.ZenSnapshot,
+        val generation: Int,
+        val times: SyncCollectionTimes,
+    )
+
+    /** Guarded by `this`. */
+    private var checkedRead: CheckedRead? = null
+
     fun invalidateMemory() {
-        synchronized(this) { memorySnapshot = null }
+        synchronized(this) {
+            memorySnapshot = null
+            checkedRead = null
+        }
     }
 
     fun cache(snapshot: ZenSpaces.ZenSnapshot) {
+        cache(snapshot, generation = 0, readAt = null)
+    }
+
+    /** Caches [snapshot]; [readAt] marks it as read under those times during [generation]. */
+    internal fun cache(snapshot: ZenSpaces.ZenSnapshot, generation: Int, readAt: SyncCollectionTimes?) {
         val context = contextOrNull
-        if (context != null) {
-            cache(context, snapshot)
-        } else {
-            synchronized(this) { memorySnapshot = snapshot }
+        if (context != null) writeFile(context, snapshot)
+        synchronized(this) {
+            memorySnapshot = snapshot
+            checkedRead = readAt?.let { CheckedRead(snapshot, generation, it) }
         }
     }
 
     fun cache(context: Context, snapshot: ZenSpaces.ZenSnapshot) {
+        writeFile(context, snapshot)
+        synchronized(this) {
+            memorySnapshot = snapshot
+            checkedRead = null
+        }
+    }
+
+    private fun writeFile(context: Context, snapshot: ZenSpaces.ZenSnapshot) {
         runCatching {
             File(context.filesDir, CACHE_FILE).writeText(
                 ZenSpaces.encodeSnapshot(snapshot).toString(),
                 Charsets.UTF_8,
             )
         }
-        synchronized(this) { memorySnapshot = snapshot }
     }
+
+    /**
+     * The cached snapshot, only when it was read under exactly [times]
+     * during [generation] and nothing cached another snapshot since.
+     */
+    internal fun snapshotReadAt(times: SyncCollectionTimes, generation: Int): ZenSpaces.ZenSnapshot? =
+        synchronized(this) {
+            val read = checkedRead ?: return null
+            read.snapshot.takeIf {
+                read.generation == generation && read.times == times && memorySnapshot === read.snapshot
+            }
+        }
 
     fun cachedSnapshot(context: Context): ZenSpaces.ZenSnapshot? {
         val file = File(context.filesDir, CACHE_FILE)
@@ -113,7 +156,10 @@ object SnapshotCache {
             runCatching { File(context.filesDir, CACHE_FILE).delete() }
             lastSpacePrefs(context).edit().remove(KEY_LAST_SPACE).apply()
         }
-        synchronized(this) { memorySnapshot = null }
+        synchronized(this) {
+            memorySnapshot = null
+            checkedRead = null
+        }
     }
 
     /**
