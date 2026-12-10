@@ -1,6 +1,5 @@
 package de.kjell.zencompanion.ui.screens
 
-import android.text.format.DateUtils
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -30,6 +29,7 @@ import de.kjell.zencompanion.data.ClosedPageReason
 import de.kjell.zencompanion.data.ClosedPages
 import de.kjell.zencompanion.data.searchVisits
 import de.kjell.zencompanion.ui.components.Favicon
+import de.kjell.zencompanion.ui.components.relativeTime
 import de.kjell.zencompanion.ui.theme.LocalZenColors
 import de.kjell.zencompanion.ui.theme.ZenEmptyState
 import de.kjell.zencompanion.ui.theme.ZenListItem
@@ -237,13 +237,7 @@ private fun ClosedPageItem(page: ClosedPage, onOpen: () -> Unit) {
     } else {
         page.host
     }
-    val closedAt = remember(page.closedAt) {
-        DateUtils.getRelativeTimeSpanString(
-            page.closedAt,
-            System.currentTimeMillis(),
-            DateUtils.MINUTE_IN_MILLIS,
-        ).toString()
-    }
+    val closedAt = relativeTime(page.closedAt)
     ZenListItem(
         headline = page.title ?: page.host,
         supportingText = supporting,

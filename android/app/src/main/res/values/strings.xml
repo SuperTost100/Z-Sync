@@ -24,6 +24,7 @@
     <string name="common_cancel">Cancel</string>
     <string name="common_close">Close</string>
     <string name="common_done">Done</string>
+    <string name="common_just_now">Just now</string>
     <string name="signin_confirm">Done</string>
     <string name="signin_finishing">Completing sign-in…</string>
     <string name="signin_unverified_hint">Check your email to confirm your Mozilla account. This window continues automatically once confirmed.</string>

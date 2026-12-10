@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.text.format.DateUtils
 import android.text.format.Formatter
 import android.widget.Toast
 import androidx.compose.foundation.layout.Box
@@ -50,6 +49,7 @@ import de.kjell.zencompanion.ui.browser.DownloadState
 import de.kjell.zencompanion.ui.browser.DownloadTask
 import de.kjell.zencompanion.ui.browser.downloadPercent
 import de.kjell.zencompanion.ui.browser.typeForName
+import de.kjell.zencompanion.ui.components.relativeTime
 import de.kjell.zencompanion.ui.sheets.ZenSheet
 import de.kjell.zencompanion.ui.theme.LocalZenColors
 import de.kjell.zencompanion.ui.theme.ZenEmptyState
@@ -195,7 +195,7 @@ private fun DownloadRow(
 ) {
     val context = LocalContext.current
     val size = if (record.bytes >= 0) Formatter.formatShortFileSize(context, record.bytes) else null
-    val date = DateUtils.getRelativeTimeSpanString(record.finishedAt).toString()
+    val date = relativeTime(record.finishedAt)
     val state = when {
         record.outcome == DownloadOutcome.FAILED -> {
             val reason = DownloadFailure.entries.firstOrNull { it.name == record.failure }

@@ -1,6 +1,5 @@
 package de.kjell.zencompanion.ui.sheets
 
-import android.text.format.DateUtils
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -39,6 +38,7 @@ import de.kjell.zencompanion.favicon.FaviconResolver
 import de.kjell.zencompanion.sync.SyncedActivityService
 import de.kjell.zencompanion.ui.ActivityState
 import de.kjell.zencompanion.ui.components.Favicon
+import de.kjell.zencompanion.ui.components.relativeTime
 import de.kjell.zencompanion.ui.theme.LocalZenColors
 import de.kjell.zencompanion.ui.theme.ZenListGroup
 import de.kjell.zencompanion.ui.theme.ZenEmptyState
@@ -51,7 +51,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import de.kjell.zencompanion.ui.theme.ZenLoadingIndicator
 import de.kjell.zencompanion.ui.theme.liftBorder
 import java.net.URL
-import java.util.Date
 
 /**
  * The Zen archive's content: the synced browsing history as a page of the
@@ -192,18 +191,12 @@ private fun HistoryRow(
 
 // MARK: - Helpers
 
+@Composable
 private fun historySecondary(entry: SyncedActivityService.HistoryEntry): String =
     listOfNotNull(
         runCatching { URL(entry.url).host }.getOrNull(),
-        entry.lastVisit?.let { relative(it) },
+        entry.lastVisit?.let { relativeTime(it.time) },
     ).joinToString(" · ")
-
-private fun relative(date: Date): String =
-    DateUtils.getRelativeTimeSpanString(
-        date.time,
-        System.currentTimeMillis(),
-        DateUtils.MINUTE_IN_MILLIS,
-    ).toString()
 
 internal fun filterHistory(
     entries: List<SyncedActivityService.HistoryEntry>,
