@@ -398,10 +398,13 @@ enum BookmarksSyncService {
         // is the state this read observed, and publication is ordered by it.
         let (records, lastModified) = try await client.getCollectionWithMetadata(collection: collection)
         let cleartexts = try await decrypt(records, client: client, strict: false)
+        // A tree missing a record that failed to decrypt is published
+        // unmarked, so the next check reads again.
+        let lost = await client.hadIncompleteRead
         guard AccountStore.isCurrent(generation) else { throw BookmarksSyncError.sessionEnded }
         let tree = ZenBookmarksTree.build(cleartexts)
         // The one publication path: no caller writes the tree again.
-        publish(tree, generation: generation, readID: readID, version: lastModified, readAt: times)
+        publish(tree, generation: generation, readID: readID, version: lastModified, readAt: lost ? nil : times)
         return tree
     }
 

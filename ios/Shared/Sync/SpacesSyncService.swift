@@ -1724,8 +1724,17 @@ enum SpacesSyncService {
             if let times, let cached = cachedSnapshot(readAt: times, generation: started) {
                 return cached
             }
-            let fresh = try await storage.read { try await loadSnapshot(client: $0) }
-            fetched = (fresh, times)
+            var complete = false
+            let fresh = try await storage.read { client -> ZenSnapshot in
+                let snapshot = try await loadSnapshot(client: client)
+                let lost = await client.hadIncompleteRead
+                complete = !lost
+                return snapshot
+            }
+            // A read that lost a request or a record (the prefs read falls
+            // back to defaults) is cached unmarked, so the next check reads
+            // again.
+            fetched = (fresh, complete ? times : nil)
             return fresh
         }
         // A sign-out during the fetch already deleted the cache; don't refill it.

@@ -155,6 +155,12 @@ actor SyncClient {
     /// True once a record failed to decrypt with this client's keys.
     private(set) var hadDecryptFailure = false
 
+    /// True once a read on this client lost data: a `getRecords` request
+    /// failed or stopped before the last page, or a record could not be
+    /// decrypted or parsed. A caller that skips such a loss must not treat
+    /// its result as a full copy of the server.
+    private(set) var hadIncompleteRead = false
+
     func infoCollections() async throws -> [String: Double] {
         try await Self.infoCollections(creds: creds, transport: transport)
     }
@@ -188,12 +194,19 @@ actor SyncClient {
     /// Follows the server's pagination (`X-Weave-Next-Offset`) so accounts
     /// with more records than one page returns still get everything.
     func getRecords(collection: String) async throws -> [[String: Any]] {
-        try await Self.readCollection(
-            creds: creds,
-            collection: collection,
-            transport: transport,
-            conditional: false
-        ).records
+        do {
+            let read = try await Self.readCollection(
+                creds: creds,
+                collection: collection,
+                transport: transport,
+                conditional: false
+            )
+            if !read.complete { hadIncompleteRead = true }
+            return read.records
+        } catch {
+            hadIncompleteRead = true
+            throw error
+        }
     }
 
     /// Consistent collection read for conflict-safe writes (SPEC §7.2):
@@ -326,8 +339,13 @@ actor SyncClient {
 
     func decryptRecord(collection: String, record: [String: Any]) throws -> [String: Any] {
         guard let payload = record["payload"] as? String else { return [:] }
-        let data = try decrypt(payload, collection: collection)
-        return (try JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        do {
+            let data = try decrypt(payload, collection: collection)
+            return (try JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        } catch {
+            hadIncompleteRead = true
+            throw error
+        }
     }
 
     private func decrypt(_ payload: String, collection: String) throws -> Data {

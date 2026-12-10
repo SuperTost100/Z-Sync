@@ -848,6 +848,43 @@ final class SyncTransportTests: XCTestCase {
         }
     }
 
+    /// The times are taken before the read: a change that lands while the
+    /// spaces are being read moves the time past the mark, so the next check
+    /// reads again instead of keeping the older snapshot.
+    func testQuietRefreshReadsAgainWhenTheServerChangedDuringTheRead() async throws {
+        let server = try installChangeCheckServer()
+        defer { restoreAccountStore() }
+        let keys = defaultKeys
+        server.afterSpacesRead { _ = try? server.seedSpace(name: "Moved on", keys: keys) }
+
+        let first = try await SpacesSyncService.refreshIfChanged()
+        XCTAssertEqual(first.spaces.first?.name, "Space", "the read saw the server before the change")
+        server.clearLog()
+
+        let second = try await SpacesSyncService.refreshIfChanged()
+
+        XCTAssertTrue(server.storagePaths.contains("/storage/spaces"))
+        XCTAssertEqual(second.spaces.first?.name, "Moved on")
+    }
+
+    /// A failed prefs read falls back to the default prefs. That snapshot
+    /// must not be kept by the check: the next quiet refresh reads again and
+    /// shows the synced prefs.
+    func testQuietRefreshReadsAgainAfterAFailedPrefsRead() async throws {
+        let server = try installChangeCheckServer()
+        defer { restoreAccountStore() }
+        server.failNextRead("/storage/prefs", status: 500)
+
+        let degraded = try await SpacesSyncService.refreshIfChanged()
+        XCTAssertEqual(degraded.normalTabsCapability, .absent, "the prefs read failed")
+        server.clearLog()
+
+        let healed = try await SpacesSyncService.refreshIfChanged()
+
+        XCTAssertTrue(server.storagePaths.contains("/storage/prefs"))
+        XCTAssertEqual(healed.normalTabsCapability, .enabled)
+    }
+
     /// Records that fail to decrypt with the kept keys drop them: the read
     /// runs again with `crypto/keys` fetched fresh, as a new client would.
     func testQuietRefreshFetchesTheKeysAgainAfterADecryptFailure() async throws {
@@ -955,6 +992,36 @@ final class SyncTransportTests: XCTestCase {
         server.clearLog()
         _ = try await BookmarksSyncService.fetchTreeIfChanged()
         XCTAssertTrue(server.storagePaths.contains("/storage/bookmarks"), "clearing the cache drops the mark")
+    }
+
+    /// A bookmark that fails to decrypt is left out of the tree, and that
+    /// tree is not kept by the check.
+    func testBookmarksCheckReadsAgainAfterARecordFailedToDecrypt() async throws {
+        let server = try installChangeCheckServer()
+        let cacheDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ChangeCheck-\(UUID().uuidString)", isDirectory: true)
+        BookmarksSyncService.cacheURLOverride = cacheDirectory.appendingPathComponent("cache.json")
+        BookmarksSyncService.clearCache()
+        defer {
+            BookmarksSyncService.clearCache()
+            BookmarksSyncService.cacheURLOverride = nil
+            try? FileManager.default.removeItem(at: cacheDirectory)
+            restoreAccountStore()
+        }
+        try server.seedBookmarks(["b1"], keys: defaultKeys)
+        let otherKeys = SyncCrypto.KeyBundle(
+            encryptionKey: Data(repeating: 0x55, count: 32),
+            hmacKey: Data(repeating: 0x66, count: 32)
+        )
+        try server.seed("bookmarks", id: "broken", cleartext: [
+            "id": "broken", "type": "bookmark", "parentid": "mobile",
+        ], keys: otherKeys)
+
+        _ = try await BookmarksSyncService.fetchTreeIfChanged()
+        server.clearLog()
+        _ = try await BookmarksSyncService.fetchTreeIfChanged()
+
+        XCTAssertTrue(server.storagePaths.contains("/storage/bookmarks"))
     }
 
     private func containsURL(_ url: String, in nodes: [BookmarkNode]) -> Bool {
@@ -1198,6 +1265,8 @@ final class ChangeCheckServer: SyncHTTPTransport {
     private var log: [(path: String, bytes: Int)] = []
     private var infoAnswer: (status: Int, body: Data)?
     private var hiddenFromInfo: Set<String> = []
+    private var failingReads: [String: Int] = [:]
+    private var spacesReadHook: (() -> Void)?
 
     init(kB: Data, keys: SyncCrypto.KeyBundle) {
         auth = FxAAndSyncServer(kB: kB, storageKeys: keys)
@@ -1212,6 +1281,10 @@ final class ChangeCheckServer: SyncHTTPTransport {
     func bump(_ collection: String) { lock.withLock { _ = tick(collection) } }
     func answerInfo(status: Int, body: Data) { lock.withLock { infoAnswer = (status, body) } }
     func hideFromInfo(_ collection: String) { lock.withLock { _ = hiddenFromInfo.insert(collection) } }
+    /// The next GET of `path` (a storage path like `/storage/prefs`) answers `status` with no body.
+    func failNextRead(_ path: String, status: Int) { lock.withLock { failingReads[path] = status } }
+    /// Runs once, right after the server answered `GET /storage/spaces`, outside its lock.
+    func afterSpacesRead(_ hook: @escaping () -> Void) { lock.withLock { spacesReadHook = hook } }
 
     /// Stores `keys` in `crypto/keys`. `bumpTime: false` keeps the
     /// collection's time, as a broken client could.
@@ -1280,14 +1353,20 @@ final class ChangeCheckServer: SyncHTTPTransport {
 
     func send(_ request: SyncHTTPRequest) async throws -> SyncHTTPResponse {
         guard request.url.host == "sync.example.com" else { return try await auth.send(request) }
-        return lock.withLock {
-            var path = request.url.path
-            let endpointPath = "/1.0/sync/1.5"
-            if path.hasPrefix(endpointPath) { path.removeFirst(endpointPath.count) }
-            let response = answer(request, path: path)
+        var path = request.url.path
+        let endpointPath = "/1.0/sync/1.5"
+        if path.hasPrefix(endpointPath) { path.removeFirst(endpointPath.count) }
+        let (response, hook) = lock.withLock { () -> (SyncHTTPResponse, (() -> Void)?) in
+            let failure = request.method == "GET" ? failingReads.removeValue(forKey: path) : nil
+            let response = failure.map { SyncHTTPResponse(statusCode: $0, headers: [:], body: Data()) }
+                ?? answer(request, path: path)
             log.append((path, response.body.count))
-            return response
+            guard request.method == "GET", path == "/storage/spaces" else { return (response, nil) }
+            defer { spacesReadHook = nil }
+            return (response, spacesReadHook)
         }
+        hook?()
+        return response
     }
 
     /// Called with the lock held.
