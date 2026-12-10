@@ -546,9 +546,8 @@ enum BookmarksSaving {
             // A removal whose refresh failed wins over the stale cache: the
             // page is not bookmarked here any more.
             if isPendingZenRemoval(trimmed) { return nil }
-            if let tree = BookmarksSyncService.cachedTree(),
-               let node = bookmarkNode(in: tree, url: trimmed) {
-                return BookmarkDestination(source: .zen, folderId: tree.location(of: node.id)?.parent)
+            if let place = BookmarksSyncService.cachedIndex()?.place(of: trimmed) {
+                return BookmarkDestination(source: .zen, folderId: place.folderId)
             }
             return isPendingZenSave(trimmed) ? BookmarkDestination(source: .zen) : nil
         }

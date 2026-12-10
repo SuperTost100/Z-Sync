@@ -146,18 +146,21 @@ class BookmarkDestination(val source: BookmarksSource, folderId: String? = null)
  * meanwhile), then writes through a temp file that is moved over the real
  * one. A missing or unreadable file is an empty list, never a crash.
  *
+ * Reads answer from the file as last read while its modification time and
+ * size are unchanged: the browser asks "is this page saved" on every page
+ * change. The copy is shared by every instance on the same file, and every
+ * write drops it.
+ *
  * iOS port: `LocalBookmarksStore` in `Shared/Data/LocalBookmarks.swift`.
  */
 class LocalBookmarksFile(private val file: File) {
-    fun items(): List<BookmarkItem> = read()
+    fun items(): List<BookmarkItem> = snapshot().items
 
     fun children(parentId: String?): List<BookmarkItem> =
-        read().filter { it.parentId == parentId }
+        snapshot().items.filter { it.parentId == parentId }
 
-    fun bookmarkForUrl(url: String): BookmarkItem? {
-        val key = url.trim()
-        return read().firstOrNull { it.kind == BookmarkKind.BOOKMARK && BookmarkUrl.same(it.url, key) }
-    }
+    fun bookmarkForUrl(url: String): BookmarkItem? =
+        snapshot().bookmarksByKey[BookmarkUrl.key(url.trim())]
 
     fun isBookmarked(url: String): Boolean = bookmarkForUrl(url) != null
 
@@ -259,9 +262,29 @@ class LocalBookmarksFile(private val file: File) {
         return false
     }
 
+    /** The file as last read, read again when its stamp changed. */
+    private fun snapshot(): Snapshot {
+        val path = file.absolutePath
+        synchronized(snapshotLock) {
+            val modified = file.lastModified()
+            val length = file.length()
+            lastSnapshot?.let {
+                if (it.path == path && it.modified == modified && it.length == length) return it
+            }
+            // A file that cannot be read right now is not kept: the next read tries again.
+            val text = if (file.exists()) runCatching { file.readText() }.getOrNull() else null
+            val fresh = Snapshot(path, modified, length, decode(text))
+            if (text != null) lastSnapshot = fresh
+            return fresh
+        }
+    }
+
     private fun read(): List<BookmarkItem> {
         if (!file.exists()) return emptyList()
-        val text = runCatching { file.readText() }.getOrNull()
+        return decode(runCatching { file.readText() }.getOrNull())
+    }
+
+    private fun decode(text: String?): List<BookmarkItem> {
         if (text.isNullOrBlank()) return emptyList()
         val root = runCatching { JSONObject(text) }.getOrNull() ?: return emptyList()
         val array = root.optJSONArray("items") ?: return emptyList()
@@ -317,6 +340,9 @@ class LocalBookmarksFile(private val file: File) {
             if (!temp.moveOver(file)) throw IOException("could not replace ${file.name}")
         } finally {
             temp.delete()
+            // Dropped after the file is replaced (or the write failed), never
+            // before: a read in between would keep the old contents.
+            synchronized(snapshotLock) { lastSnapshot = null }
         }
     }
 
@@ -342,8 +368,29 @@ class LocalBookmarksFile(private val file: File) {
             )
             .toString()
 
+    /** One read of the file, with its first bookmark per [BookmarkUrl.key]. */
+    private class Snapshot(val path: String, val modified: Long, val length: Long, val items: List<BookmarkItem>) {
+        val bookmarksByKey: Map<String, BookmarkItem> = HashMap<String, BookmarkItem>().also { byKey ->
+            for (item in items) {
+                val url = item.url
+                if (item.kind != BookmarkKind.BOOKMARK || url == null) continue
+                val key = BookmarkUrl.key(url)
+                if (key !in byKey) byKey[key] = item
+            }
+        }
+    }
+
     private companion object {
         const val VERSION = 1
+
+        /**
+         * Guards [lastSnapshot]. A read holds it from the file's stamp to
+         * storing the copy, and a write drops the copy under it after the file
+         * is replaced, so a read that overlaps a write never keeps the older
+         * contents. One copy for the process: the app reads one file.
+         */
+        val snapshotLock = Any()
+        var lastSnapshot: Snapshot? = null
     }
 }
 

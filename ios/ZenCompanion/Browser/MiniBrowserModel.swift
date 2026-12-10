@@ -1472,7 +1472,8 @@ final class MiniBrowserModel {
     var offersBookmarks: Bool { !bookmarkSources.isEmpty }
 
     /// Re-reads the sources and whether the page is in one of them. Cheap:
-    /// the Zen source answers from its cached tree, nothing is fetched.
+    /// both sources answer from an index of their file, which is read again
+    /// only when it changed; nothing is fetched.
     func refreshBookmarkState() {
         let sources = bookmarks.effectiveSources()
         if bookmarkSources != sources { bookmarkSources = sources }

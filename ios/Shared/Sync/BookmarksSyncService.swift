@@ -138,6 +138,21 @@ enum BookmarksSyncService {
     /// read at, when its publisher knew it. Guarded by `cacheLock`.
     private static var cachedVersion: Double?
 
+    /// The cache file as last decoded, while its `FileStamp` is unchanged: the
+    /// browser asks "is this page saved" on every page change, and decoding
+    /// the whole tree each time stalled the main thread. `writeCacheFile` and
+    /// `clearCache()` drop it; a write from the Share Extension changes the
+    /// stamp. Guarded by `cacheLock`.
+    private struct DecodedCache {
+        let url: URL
+        let stamp: FileStamp
+        let tree: [BookmarkNode]
+        /// Built on the first lookup, not with the tree.
+        var index: BookmarkTreeIndex?
+    }
+
+    private static var decodedCache: DecodedCache?
+
     /// The tree from the last successful read or write, or nil when none is
     /// cached yet (or the cache is from a schema this build cannot migrate).
     static func cachedTree() -> [BookmarkNode]? {
@@ -147,18 +162,50 @@ enum BookmarksSyncService {
         return readCacheFile()
     }
 
+    /// The cached tree's index for address lookups, or nil when no tree is
+    /// cached. Like `cachedTree()`, demo mode answers from the demo tree.
+    static func cachedIndex() -> BookmarkTreeIndex? {
+        // The demo tree is a handful of entries and changes in memory.
+        if AccountStore.isDemo { return BookmarkTreeIndex(demoTree()) }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard var decoded = currentDecodedCache() else { return nil }
+        if let index = decoded.index { return index }
+        let index = BookmarkTreeIndex(decoded.tree)
+        decoded.index = index
+        decodedCache = decoded
+        return index
+    }
+
     /// The tree on disk, without the demo shortcut (the demo tree seeds
     /// itself from here).
     private static func readCacheFile() -> [BookmarkNode]? {
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        guard let data = try? Data(contentsOf: cacheURL),
+        return currentDecodedCache()?.tree
+    }
+
+    /// The decoded cache file, decoded again only when its stamp changed.
+    /// A file that cannot be read right now (locked by data protection while
+    /// the phone is locked) or decoded is not kept. Caller holds `cacheLock`.
+    private static func currentDecodedCache() -> DecodedCache? {
+        let url = cacheURL
+        guard let stamp = FileStamp(url) else {
+            decodedCache = nil
+            return nil
+        }
+        if let decodedCache, decodedCache.url == url, decodedCache.stamp == stamp {
+            return decodedCache
+        }
+        guard let data = try? Data(contentsOf: url),
               let file = try? JSONDecoder().decode(CachedTree.self, from: data),
               file.version >= oldestCacheVersion,
               file.version <= cacheVersion
         else { return nil }
-        guard file.version < cacheVersion else { return file.tree }
-        return migrated(file.tree, from: file.version)
+        let tree = file.version < cacheVersion ? migrated(file.tree, from: file.version) : file.tree
+        let decoded = DecodedCache(url: url, stamp: stamp, tree: tree)
+        decodedCache = decoded
+        return decoded
     }
 
     /// Converts a cache an older build wrote (SPEC §8: the platforms must
@@ -286,6 +333,8 @@ enum BookmarksSyncService {
     /// published file untouched) when encoding or the rename fails.
     @discardableResult
     private static func writeCacheFile(_ tree: [BookmarkNode]) -> Bool {
+        // Called under `cacheLock`, like every read of the decoded copy.
+        defer { decodedCache = nil }
         let file = CachedTree(version: cacheVersion, tree: tree)
         guard let data = try? JSONEncoder().encode(file) else { return false }
         try? FileManager.default.createDirectory(
@@ -310,6 +359,7 @@ enum BookmarksSyncService {
         cacheLock.lock()
         defer { cacheLock.unlock() }
         try? FileManager.default.removeItem(at: cacheURL)
+        decodedCache = nil
         // The ordering state goes with the tree: the next account's collection
         // versions are its own, so a stale watermark must not reject them.
         cachedReadID = 0

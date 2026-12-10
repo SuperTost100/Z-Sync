@@ -2,6 +2,7 @@ package de.kjell.zencompanion.sync
 
 import android.content.Context
 import de.kjell.zencompanion.data.AccountStore
+import de.kjell.zencompanion.data.BookmarkTreeIndex
 import de.kjell.zencompanion.data.DemoCatalog
 import de.kjell.zencompanion.util.moveOver
 import java.io.File
@@ -109,9 +110,60 @@ object BookmarksSyncService {
     /** The last fetched tree for the current account, or null when nothing is cached. */
     fun cachedTree(context: Context): List<BookmarkNode>? {
         if (AccountStore.isDemo(context)) return DemoCatalog.bookmarks.tree()
-        val text = runCatching { cacheFile(context).readText() }.getOrNull()
-        if (text.isNullOrBlank()) return null
-        return ZenBookmarksCache.decode(text, accountUid(context))
+        return decodedCache(context)?.tree
+    }
+
+    /** [cachedTree]'s index for address lookups, or null when nothing is cached. */
+    internal fun cachedIndex(context: Context): BookmarkTreeIndex? {
+        // The demo tree is a handful of entries and changes in memory.
+        if (AccountStore.isDemo(context)) return BookmarkTreeIndex(DemoCatalog.bookmarks.tree())
+        return decodedCache(context)?.index
+    }
+
+    /**
+     * The cache file as last decoded, while the file and the account it was
+     * decoded for are unchanged: the browser asks "is this page saved" on every
+     * page change, and decoding the whole tree each time was most of that
+     * lookup. [cache] and [clearCache] drop it after they touch the file.
+     */
+    private class DecodedCache(
+        val path: String,
+        val modified: Long,
+        val length: Long,
+        val account: String?,
+        val tree: List<BookmarkNode>,
+    ) {
+        val index by lazy { BookmarkTreeIndex(tree) }
+    }
+
+    /**
+     * Guards [decoded]. A read holds it from the file's stamp to storing the
+     * copy, and a write drops the copy under it after the file is replaced,
+     * so a read that overlaps a write never keeps the older tree.
+     */
+    private val decodedLock = Any()
+    private var decoded: DecodedCache? = null
+
+    private fun decodedCache(context: Context): DecodedCache? {
+        val account = accountUid(context)
+        val file = cacheFile(context)
+        synchronized(decodedLock) {
+            val modified = file.lastModified()
+            val length = file.length()
+            decoded?.let {
+                if (it.path == file.path && it.modified == modified && it.length == length && it.account == account) {
+                    return it
+                }
+            }
+            val text = runCatching { file.readText() }.getOrNull()
+            if (text.isNullOrBlank()) return null
+            val tree = ZenBookmarksCache.decode(text, account) ?: return null
+            return DecodedCache(file.path, modified, length, account, tree).also { decoded = it }
+        }
+    }
+
+    private fun dropDecodedCache() {
+        synchronized(decodedLock) { decoded = null }
     }
 
     /** True when [url] is in the last fetched tree. Never hits the network. */
@@ -497,6 +549,7 @@ object BookmarksSyncService {
         synchronized(cacheLock) {
             cacheGeneration.incrementAndGet()
             runCatching { cacheFile(context).delete() }
+            dropDecodedCache()
             // The ordering state goes with the tree: the next account's
             // collection versions are its own, so a stale watermark must not
             // reject them.
@@ -543,6 +596,7 @@ object BookmarksSyncService {
                     temp.delete()
                 }
             }.getOrDefault(false)
+            dropDecodedCache()
             if (!written) return
             cachedReadId.set(readId)
             cachedVersion = version

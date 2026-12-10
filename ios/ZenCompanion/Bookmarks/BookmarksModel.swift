@@ -112,7 +112,23 @@ final class BookmarksModel {
     /// orders entries undone together.
     private var zenMovesInFlight = 0
 
-    private(set) var tree: [BookmarkNode] = []
+    /// The page's tree. Read on first use, not in `init`: SwiftUI builds a
+    /// new model each time the view that owns it is re-created and keeps only
+    /// the first, so `init` must not read a file or observe anything.
+    private(set) var tree: [BookmarkNode] {
+        get {
+            startIfNeeded()
+            return storedTree
+        }
+        set {
+            startIfNeeded()
+            storedTree = newValue
+        }
+    }
+
+    private var storedTree: [BookmarkNode] = []
+    @ObservationIgnored private var started = false
+
     /// Open folders. Kept while the app runs; a folder that disappears just
     /// stops matching.
     private(set) var expanded: Set<String> = []
@@ -132,9 +148,16 @@ final class BookmarksModel {
         self.source = source
         self.store = store
         self.zen = zen
+    }
+
+    /// The first read of the tree: the source's file or cached tree, and the
+    /// observers that keep it current.
+    private func startIfNeeded() {
+        guard !started else { return }
+        started = true
         switch source {
-        case .local: tree = store.tree()
-        case .zen: tree = zen.cachedTree() ?? []
+        case .local: storedTree = store.tree()
+        case .zen: storedTree = zen.cachedTree() ?? []
         }
         changeObserver.token = NotificationCenter.default.addObserver(
             forName: .bookmarksDidChange,

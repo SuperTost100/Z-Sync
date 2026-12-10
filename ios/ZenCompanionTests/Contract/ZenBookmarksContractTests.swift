@@ -1262,7 +1262,46 @@ final class BookmarkCachePublicationTests: XCTestCase {
         XCTAssertTrue(BookmarksSaving.isBookmarked(url: url))
     }
 
+    /// The Save tile's Zen answer comes from a decoded copy of the cache
+    /// file: every publication, a sign-out's clearing and a write from the
+    /// Share Extension (another process) must show in the next lookup.
+    func testEveryCacheWriteShowsInTheNextZenLookup() throws {
+        try signIn()
+        let first = "https://aaa.example/"
+        let second = "https://bbb.example/"
+        XCTAssertNil(BookmarksSaving.destination(of: first, in: .zen), "nothing is cached yet")
+
+        BookmarksSyncService.cache(bookmarkTree(url: first, in: "toolbar"))
+        XCTAssertEqual(BookmarksSaving.destination(of: first, in: .zen)?.folderId, "toolbar")
+        XCTAssertNil(BookmarksSaving.destination(of: second, in: .zen))
+
+        BookmarksSyncService.cache(bookmarkTree(url: second, in: "toolbar"))
+        XCTAssertNil(BookmarksSaving.destination(of: first, in: .zen), "a newer publication replaces the copy")
+        XCTAssertEqual(BookmarksSaving.destination(of: second, in: .zen)?.folderId, "toolbar")
+
+        // The Share Extension writes the same file from its own process.
+        let tree = try JSONSerialization.jsonObject(with: JSONEncoder().encode(bookmarkTree(url: first, in: "menu")))
+        let file = try JSONSerialization.data(withJSONObject: ["version": 3, "tree": tree])
+        try file.write(to: BookmarksSyncService.cacheURL, options: .atomic)
+        XCTAssertEqual(BookmarksSaving.destination(of: first, in: .zen)?.folderId, "menu")
+        XCTAssertNil(BookmarksSaving.destination(of: second, in: .zen))
+
+        BookmarksSyncService.clearCache()
+        XCTAssertNil(BookmarksSaving.destination(of: first, in: .zen), "signing out clears the copy too")
+        XCTAssertNil(BookmarksSyncService.cachedTree())
+    }
+
     // MARK: - Helpers
+
+    private func bookmarkTree(url: String, in folder: String) -> [BookmarkNode] {
+        [BookmarkNode(
+            id: folder,
+            kind: .folder,
+            title: folder,
+            children: [BookmarkNode(id: "b-1", kind: .bookmark, title: "Page", url: url)],
+            isRoot: true
+        )]
+    }
 
     private func signIn() throws {
         try AccountStore.save(
