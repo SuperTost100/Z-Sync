@@ -8,6 +8,10 @@ import SwiftUI
 /// so the spaces carry no action bar. Signed out the same screen stands: the
 /// account's content is a placeholder skeleton and a card offers sign-in.
 struct SpacesBrowserView: View {
+    // Temporary, CI only: Xcode 26.6 times out type-checking the inline binding.
+    private var pagerBinding: Binding<Int?> {
+        Binding(get: { model.pagerPosition }, set: { if let val = $0 { model.pagerMoved(to: val) } })
+    }
     /// The signed-in account, nil while the reader uses the app without one.
     let account: AccountSnapshot?
     /// Why the last session ended, shown in the signed-out card.
@@ -425,10 +429,7 @@ struct SpacesBrowserView: View {
                             .mask {
                                 Rectangle().padding(.vertical, -10_000)
                             }
-                            .scrollPosition(id: Binding(
-                                get: { model.pagerPosition },
-                                set: { if let val = $0 { model.pagerMoved(to: val) } }
-                            ))
+                            .scrollPosition(id: pagerBinding)
                             // The live swipe fraction: the background and the
                             // content's tone follow this instead of the page
                             // index, so neither can arrive after the other.

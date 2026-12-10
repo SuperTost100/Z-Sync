@@ -344,10 +344,13 @@ final class BrowserHistoryTests: XCTestCase {
         let store = makeStore(file: file)
         let typed = ["ar", "art", "arti", "artic", "swift s", "site3"]
         let oldSuggest = time(3) { for q in typed { _ = suggestedTheOldWay(store.visits, for: q, excluding: nil, limit: 2) } } / 6
-        let firstNew = time(0) { _ = store.suggestions(for: "zz") }
+        let fresh = makeStore(file: file)
+        let firstStart = Date()
+        _ = fresh.suggestions(for: "ar")
+        let firstNew = Date().timeIntervalSince(firstStart) * 1000
         let newSuggest = time(20) { for q in typed { _ = store.suggestions(for: q) } } / 6
         XCTFail(String(
-            format: "TIMING clean old %.1f ms new %.1f ms | decode %.1f ms | store init now %.1f ms | save encode+write %.1f ms | suggest per key old %.2f ms new %.2f ms | first new %.1f ms",
+            format: "TIMING clean old %.1f ms new %.1f ms | decode %.1f ms | store init now %.1f ms | save encode+write %.1f ms | suggest per key old %.2f ms new %.2f ms | first key on a fresh store %.1f ms",
             oldClean, newClean, decode, load, save, oldSuggest, newSuggest, firstNew
         ))
     }
