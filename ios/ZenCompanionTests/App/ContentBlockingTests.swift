@@ -521,6 +521,152 @@ final class FilterListUpdatesTests: XCTestCase {
     }
 }
 
+/// The parsed lists kept between launches, so a launch with unchanged files
+/// reads no list text.
+final class ParsedListsCacheTests: XCTestCase {
+    private let key = "app 1.0-15 bundled-easylist=1:2 easylist=- peterlowe=10:20"
+
+    private func bundledLists() throws -> [String: BlockList] {
+        var lists: [String: BlockList] = [:]
+        for name in ["easylist", "easyprivacy"] {
+            let url = try XCTUnwrap(Bundle.main.url(forResource: name, withExtension: "txt"), name)
+            lists[name] = BlockList.parse(try String(contentsOf: url, encoding: .utf8))
+        }
+        // No version line, as Peter Lowe's list.
+        lists["peterlowe"] = BlockList.parse(
+            "[Adblock Plus]\n!Title: no version\n||ads.example^\n@@||ok.ads.example^$domain=a.example|b.example\n"
+        )
+        return lists
+    }
+
+    private func assertSameLists(_ expected: [String: BlockList], _ actual: [String: BlockList]?,
+                                 file: StaticString = #filePath, line: UInt = #line) {
+        guard let actual else { return XCTFail("no lists", file: file, line: line) }
+        XCTAssertEqual(Set(expected.keys), Set(actual.keys), file: file, line: line)
+        for (id, list) in expected {
+            guard let other = actual[id] else { continue }
+            XCTAssertEqual(list.version, other.version, id, file: file, line: line)
+            XCTAssertEqual(list.anywhere, other.anywhere, id, file: file, line: line)
+            XCTAssertEqual(list.thirdParty, other.thirdParty, id, file: file, line: line)
+            XCTAssertEqual(list.allowedEverywhere, other.allowedEverywhere, id, file: file, line: line)
+            XCTAssertEqual(list.allowedFirstParty, other.allowedFirstParty, id, file: file, line: line)
+            XCTAssertEqual(list.allowedOn, other.allowedOn, id, file: file, line: line)
+            XCTAssertEqual(list.allowedPages, other.allowedPages, id, file: file, line: line)
+            // The compiled rules are named and built from these, so they match too.
+            XCTAssertEqual(list.contentRuleListJSON(), other.contentRuleListJSON(), id, file: file, line: line)
+        }
+    }
+
+    /// The body with a checksum that matches it, to test what the checksum can't catch.
+    private func withChecksum(_ body: String) -> Data {
+        var data = Data(body.utf8)
+        var hash = ParsedListsCache.checksum(data).bigEndian
+        withUnsafeBytes(of: &hash) { data.append(contentsOf: $0) }
+        return data
+    }
+
+    func testACachedLoadEqualsTheParseOfTheBundledLists() throws {
+        let lists = try bundledLists()
+        let data = try XCTUnwrap(ParsedListsCache.encode(key: key, lists: lists))
+        assertSameLists(lists, ParsedListsCache.decode(data, key: key))
+        assertSameLists([:], ParsedListsCache.decode(try XCTUnwrap(ParsedListsCache.encode(key: key, lists: [:])), key: key))
+    }
+
+    func testAnotherKeyOrFormatIsAMiss() throws {
+        let data = try XCTUnwrap(ParsedListsCache.encode(key: key, lists: try bundledLists()))
+        XCTAssertNil(ParsedListsCache.decode(data, key: key + " x"))
+        XCTAssertNil(ParsedListsCache.decode(data, key: ""))
+
+        let body = try XCTUnwrap(String(data: data.prefix(data.count - 8), encoding: .utf8))
+        let header = "zsync-parsed-lists \(ParsedListsCache.format)\n"
+        XCTAssertTrue(body.hasPrefix(header))
+        let older = "zsync-parsed-lists \(ParsedListsCache.format - 1)\n" + body.dropFirst(header.count)
+        XCTAssertNil(ParsedListsCache.decode(withChecksum(older), key: key))
+        // The same body with its own header still reads, so the line above is what failed it.
+        XCTAssertNotNil(ParsedListsCache.decode(withChecksum(body), key: key))
+    }
+
+    func testATruncatedOrDamagedFileIsAMiss() throws {
+        let data = try XCTUnwrap(ParsedListsCache.encode(key: key, lists: try bundledLists()))
+        for size in [0, 1, 7, 8, 100, data.count / 2, data.count - 9, data.count - 8, data.count - 1] {
+            XCTAssertNil(ParsedListsCache.decode(data.prefix(size), key: key), "\(size) bytes")
+        }
+        for position in [0, 5, 40, data.count / 3, data.count / 2, data.count - 9, data.count - 8, data.count - 1] {
+            var damaged = data
+            damaged[position] ^= 0x01
+            XCTAssertNil(ParsedListsCache.decode(damaged, key: key), "byte \(position)")
+        }
+    }
+
+    func testCountsThatDisagreeWithTheLinesAreAMissEvenWithAGoodChecksum() throws {
+        let small = ["easylist": BlockList.parse("[Adblock Plus]\n! Version: 1\n||a.example^\n||b.example^\n")]
+        let data = try XCTUnwrap(ParsedListsCache.encode(key: key, lists: small))
+        let body = try XCTUnwrap(String(data: data.prefix(data.count - 8), encoding: .utf8))
+        let sizeLine = "\n2\n"
+        let range = try XCTUnwrap(body.range(of: sizeLine))
+        for count in ["3", "1", "-1", "999999999", "x"] {
+            let changed = body.replacingCharacters(in: range, with: "\n\(count)\n")
+            XCTAssertNil(ParsedListsCache.decode(withChecksum(changed), key: key), count)
+        }
+        XCTAssertNil(ParsedListsCache.decode(withChecksum(body + "extra\n"), key: key))
+        XCTAssertNil(ParsedListsCache.decode(withChecksum("garbage"), key: key))
+        // A value that would break a line is never written.
+        let broken = BlockList(
+            anywhere: ["a.example\nb"], thirdParty: [], allowedEverywhere: [], allowedFirstParty: [],
+            allowedOn: [:], allowedPages: [], version: nil
+        )
+        XCTAssertNil(ParsedListsCache.encode(key: key, lists: ["easylist": broken]))
+    }
+
+    func testTheKeyChangesWithEveryInputAndAnUpdateReplacesTheCache() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let download = folder.appendingPathComponent("easyprivacy.txt")
+        let cacheFile = folder.appendingPathComponent("parsed.cache")
+        func setModified(_ seconds: TimeInterval) throws {
+            try FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSince1970: seconds)], ofItemAtPath: download.path
+            )
+        }
+        func keyNow(app: String = "1.0-15") -> String {
+            ParsedListsCache.key(appVersion: app, files: [(name: "easyprivacy", url: download as URL?), (name: "none", url: nil)])
+        }
+
+        let missing = keyNow()
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "easyprivacy", withExtension: "txt"))
+        let text = try String(contentsOf: url, encoding: .utf8)
+        try text.write(to: download, atomically: true, encoding: .utf8)
+        try setModified(1_700_000_000)
+        let before = keyNow()
+        XCTAssertNotEqual(missing, before)
+        XCTAssertEqual(before, keyNow())
+        XCTAssertNotEqual(before, keyNow(app: "1.0-16"))
+
+        let first = ["easyprivacy": BlockList.parse(text)]
+        XCTAssertTrue(ParsedListsCache.write(cacheFile, key: before, lists: first))
+        assertSameLists(first, ParsedListsCache.read(cacheFile, key: before))
+
+        // The daily check brings a new copy: the old result no longer matches.
+        let updated = text + "\n||added.example^\n"
+        try updated.write(to: download, atomically: true, encoding: .utf8)
+        try setModified(1_700_086_400)
+        let after = keyNow()
+        XCTAssertNotEqual(before, after)
+        XCTAssertNil(ParsedListsCache.read(cacheFile, key: after))
+        let second = ["easyprivacy": BlockList.parse(updated)]
+        XCTAssertTrue(ParsedListsCache.write(cacheFile, key: after, lists: second))
+        assertSameLists(second, ParsedListsCache.read(cacheFile, key: after))
+        XCTAssertTrue(ParsedListsCache.read(cacheFile, key: after)?["easyprivacy"]?.anywhere.contains("added.example") == true)
+        XCTAssertNil(ParsedListsCache.read(cacheFile, key: before))
+
+        // The same size written at another time changes the key too.
+        try setModified(1_700_090_000)
+        XCTAssertNotEqual(after, keyNow())
+        XCTAssertNil(ParsedListsCache.read(folder.appendingPathComponent("absent.cache"), key: after))
+    }
+}
+
 @MainActor
 private final class MemoryPreferences: PreferencesStoring {    private var strings: [String: String] = [:]
     private var bools: [String: Bool] = [:]

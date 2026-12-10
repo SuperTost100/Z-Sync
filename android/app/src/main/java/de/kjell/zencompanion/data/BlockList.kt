@@ -15,13 +15,13 @@ class BlockList(
     /** Blocked only when loaded by a page on another site. */
     val thirdParty: Set<String>,
     /** Exceptions: never blocked. */
-    private val allowedEverywhere: Set<String>,
+    internal val allowedEverywhere: Set<String>,
     /** Exceptions: never blocked when the page is on the same site. */
-    private val allowedFirstParty: Set<String>,
+    internal val allowedFirstParty: Set<String>,
     /** Exceptions: blocked domain to the sites where it is allowed. */
-    private val allowedOn: Map<String, Set<String>>,
+    internal val allowedOn: Map<String, Set<String>>,
     /** Sites the list leaves alone entirely (`$document` exceptions). */
-    private val allowedPages: Set<String>,
+    internal val allowedPages: Set<String>,
     /** The list's own version line, e.g. `202610242150`. */
     val version: String?,
 ) {

@@ -5,6 +5,7 @@ import android.app.Application
 import android.content.Context
 import android.os.Bundle
 import android.util.Log
+import de.kjell.zencompanion.BuildConfig
 import de.kjell.zencompanion.util.moveOver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -475,18 +476,66 @@ object ContentBlocking {
     /** False when a newer load started meanwhile and this one published nothing. */
     private fun loadLists(context: Context): Boolean {
         val generation = loadGeneration.incrementAndGet()
+        // Taken before any list is read: a file replaced during the read leaves
+        // a key that no longer matches, so that cache is never used.
+        val cacheKey = parsedListsKey(context)
+        val cacheFile = File(context.cacheDir, PARSED_LISTS_FILE)
+        val cached = cacheKey?.let { ParsedListsCache.read(cacheFile, it) }
+        val parsed = cached ?: parseLists(context)
+        val cosmetic = parsed.cosmetic?.let { CosmeticPayload(it) }
+        // A newer load started meanwhile: its results are the ones to keep.
+        // The check and the writes share one lock, so a load that starts in
+        // between can't be half-overwritten by this one.
+        synchronized(publishLock) {
+            if (generation != loadGeneration.get()) return false
+            // A list that can't be read keeps the one in memory, so blocking
+            // never lapses while a new copy is prepared.
+            lists = lists + parsed.lists
+            // The element rules are swapped only once the new ones are parsed,
+            // so a failed read leaves the previous ones in use.
+            cosmetic?.let { cosmeticRules = it }
+            // Whatever load published, pages can stop waiting for the launch
+            // one: the lists are in memory now.
+            launchLoad.countDown()
+        }
+        // Written once the pages have their lists. A result missing a list
+        // that failed to read is not kept: the next launch reads it again.
+        if (cached == null && cacheKey != null && parsed.complete) {
+            ParsedListsCache.write(cacheFile, cacheKey, parsed)
+        }
+        return true
+    }
+
+    /**
+     * What the cached parse depends on, or null when the app's own install
+     * can't be read. `getPackageInfo` with int flags is the one below API 33.
+     */
+    @Suppress("DEPRECATION")
+    private fun parsedListsKey(context: Context): String? = runCatching {
+        // Changes with every install, also of a build whose version code stayed.
+        val installedAt = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
+        ParsedListsCache.key(
+            appVersion = BuildConfig.VERSION_CODE,
+            installedAt = installedAt,
+            downloads = FilterList.all.map { it.id to downloadedFile(context, it) },
+        )
+    }.getOrNull()
+
+    /** Each list's chosen copy, parsed from its text. */
+    private fun parseLists(context: Context): ParsedLists {
         val loaded = HashMap<String, BlockList>()
-        var cosmetic: CosmeticPayload? = null
+        var cosmetic: CosmeticFilters? = null
+        var complete = true
         for (list in FilterList.all) {
             val downloadedText = downloadedFile(context, list).takeIf { it.exists() }
-                ?.let { runCatching { it.readText() }.getOrNull() }
+                ?.let { runCatching { it.readText() }.onFailure { complete = false }.getOrNull() }
             // Only the header of the bundled copy is read to compare versions:
             // parsing a list costs seconds on a phone, and at launch pages
             // wait for these lists.
             val bundledVersion = list.assetName?.let { asset ->
                 runCatching {
                     context.assets.open("$ASSET_DIR/$asset").bufferedReader().use { BlockList.headerVersion(it) }
-                }.getOrNull()
+                }.onFailure { complete = false }.getOrNull()
             }
             val downloaded = downloadedText
                 ?.takeIf { FilterListUpdates.prefersDownload(bundledVersion, BlockList.headerVersion(it.reader())) }
@@ -500,32 +549,17 @@ object ContentBlocking {
                 chosenText = list.assetName?.let { asset ->
                     runCatching {
                         context.assets.open("$ASSET_DIR/$asset").bufferedReader().use { it.readText() }
-                    }.getOrNull()
+                    }.onFailure { complete = false }.getOrNull()
                 } ?: continue
                 chosen = BlockList.parse(chosenText)
             }
             loaded[list.id] = chosen
             // The element rules come from the ad list's own chosen copy only.
             if (list.id == FilterList.EASYLIST.id) {
-                cosmetic = CosmeticPayload(CosmeticFilters.parse(listOf(chosenText)))
+                cosmetic = CosmeticFilters.parse(listOf(chosenText))
             }
         }
-        // A newer load started meanwhile: its results are the ones to keep.
-        // The check and the writes share one lock, so a load that starts in
-        // between can't be half-overwritten by this one.
-        synchronized(publishLock) {
-            if (generation != loadGeneration.get()) return false
-            // A list that can't be read keeps the one in memory, so blocking
-            // never lapses while a new copy is prepared.
-            lists = lists + loaded
-            // The element rules are swapped only once the new ones are parsed,
-            // so a failed read leaves the previous ones in use.
-            cosmetic?.let { cosmeticRules = it }
-            // Whatever load published, pages can stop waiting for the launch
-            // one: the lists are in memory now.
-            launchLoad.countDown()
-        }
-        return true
+        return ParsedLists(loaded, cosmetic, complete)
     }
 
     /** Writes next to the list and renames over the old copy, atomically. */
@@ -579,6 +613,7 @@ object ContentBlocking {
         File(File(context.filesDir, ASSET_DIR), list.fileName)
 
     private const val ASSET_DIR = "content-blocking"
+    private const val PARSED_LISTS_FILE = "content-blocking-parsed.cache"
 
     /** Long enough for the lists to load on a slow phone, short enough that a stuck read can't hang a page. */
     private const val LAUNCH_LOAD_WAIT_SECONDS = 5L
@@ -609,6 +644,28 @@ internal fun blockingCategory(
  */
 internal class CosmeticPayload(val filters: CosmeticFilters) {
     private val genericChunks: List<String> = CosmeticFilters.cssChunks(filters.generic)
+
+    /**
+     * The generic chunks as a JSON array, built once: every document in every
+     * frame asks, and these are about 13,000 selectors.
+     */
+    private val genericJSON: String = JSONArray(genericChunks).toString()
+
+    /**
+     * [chunksFor] as the JSON array the script parses. Without exceptions on
+     * the site, the cached generic array is joined with the site's own one:
+     * an array's text is its elements' texts between commas, so the result is
+     * the same string a single array of all chunks gives.
+     */
+    fun json(host: String?): String {
+        val excluded = if (host.isNullOrEmpty()) emptySet() else filters.excludedGeneric(host)
+        if (excluded.isNotEmpty()) return JSONArray(chunksFor(host)).toString()
+        val site = if (host.isNullOrEmpty()) emptyList() else CosmeticFilters.cssChunks(filters.selectors(host))
+        if (site.isEmpty()) return genericJSON
+        val siteJSON = JSONArray(site).toString()
+        if (genericChunks.isEmpty()) return siteJSON
+        return genericJSON.dropLast(1) + "," + siteJSON.drop(1)
+    }
 
     /**
      * The chunks for [host]: the generic rules, minus the ones the site
@@ -643,7 +700,7 @@ internal fun cosmeticCSS(
     if (!settings.isOn(BlockCategory.ADS, pageHost)) return "[]"
     val payload = rules ?: return COSMETIC_LOADING
     val host = frameHost?.takeIf { it.isNotEmpty() } ?: pageHost
-    return JSONArray(payload.chunksFor(host)).toString()
+    return payload.json(host)
 }
 
 /** The answer while the lists are still loading: not JSON, so the script retries. */
