@@ -93,9 +93,8 @@ object BookmarksSaving {
                 LocalBookmarks.bookmarkForUrl(key)?.let { BookmarkDestination(BookmarksSource.LOCAL, it.parentId) }
             }
             BookmarksSource.ZEN -> {
-                val tree = BookmarksSyncService.cachedTree(context).orEmpty()
-                val node = findBookmarkNode(tree, key) ?: return null
-                BookmarkDestination(BookmarksSource.ZEN, zenParentOf(tree, node.id))
+                val place = BookmarksSyncService.cachedIndex(context)?.place(key) ?: return null
+                BookmarkDestination(BookmarksSource.ZEN, place.folderId)
             }
         }
     }
@@ -108,10 +107,7 @@ object BookmarksSaving {
                 LocalBookmarks.start(context)
                 LocalBookmarks.bookmarkForUrl(key)?.title
             }
-            BookmarksSource.ZEN -> {
-                val tree = BookmarksSyncService.cachedTree(context).orEmpty()
-                findBookmarkNode(tree, key)?.title
-            }
+            BookmarksSource.ZEN -> BookmarksSyncService.cachedIndex(context)?.place(key)?.node?.title
         }
     }
 
@@ -371,4 +367,44 @@ internal fun findBookmarkNode(tree: List<BookmarkNode>, url: String): BookmarkNo
         findBookmarkNode(node.children, url)?.let { return it }
     }
     return null
+}
+
+/**
+ * Where one tree holds an address, without walking the tree per lookup: the
+ * first bookmark for each [BookmarkUrl.key] in tree order (what
+ * [findBookmarkNode] returns) and the folder [zenParentOf] names for it. Two
+ * addresses are [BookmarkUrl.same] exactly when their keys are equal, so a
+ * lookup by key answers what the walk would. Built once per cached tree, not
+ * per page change.
+ *
+ * iOS port: `BookmarkTreeIndex` in `Shared/Sync/ZenBookmarks.swift`.
+ */
+internal class BookmarkTreeIndex(tree: List<BookmarkNode>) {
+    /** A bookmark and the folder that holds it; [folderId] is null at the top level. */
+    class Place(val node: BookmarkNode, val folderId: String?)
+
+    private val places = HashMap<String, Place>()
+
+    init {
+        // [zenParentOf] reports the parent of the first node with the id,
+        // which a duplicate id could put elsewhere.
+        val parents = HashMap<String, String?>()
+        fun walk(nodes: List<BookmarkNode>, parent: String?) {
+            for (node in nodes) {
+                if (!parents.containsKey(node.id)) parents[node.id] = parent
+                val url = node.url
+                if (node.kind == BookmarkNodeKind.BOOKMARK && url != null) {
+                    val key = BookmarkUrl.key(url)
+                    if (!places.containsKey(key)) {
+                        places[key] = Place(node, parents[node.id]?.takeIf { it.isNotEmpty() })
+                    }
+                }
+                walk(node.children, node.id)
+            }
+        }
+        walk(tree, null)
+    }
+
+    /** Where the tree holds [url] (already trimmed), or null. */
+    fun place(url: String): Place? = places[BookmarkUrl.key(url)]
 }
