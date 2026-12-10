@@ -130,6 +130,9 @@ interface BrowserRepository {
     fun lastSpaceId(): String?
     fun setLastSpaceId(id: String?)
     suspend fun refresh(): ZenSpaces.ZenSnapshot
+
+    /** The quiet foreground refresh: the cached snapshot when the server shows nothing changed, otherwise [refresh]. */
+    suspend fun refreshIfChanged(): ZenSpaces.ZenSnapshot = refresh()
     suspend fun addTab(
         url: String,
         title: String,
@@ -155,6 +158,8 @@ internal class AndroidBrowserRepository(private val context: Context) : BrowserR
     override fun setLastSpaceId(id: String?) = SnapshotCache.setLastSpaceId(context, id)
 
     override suspend fun refresh(): ZenSpaces.ZenSnapshot = SpacesSyncService.refresh(context)
+
+    override suspend fun refreshIfChanged(): ZenSpaces.ZenSnapshot = SpacesSyncService.refreshIfChanged(context)
 
     override suspend fun addTab(
         url: String,
@@ -710,8 +715,12 @@ class AppViewModel(
         }
     }
 
-    /** Automatic refresh (app start, foreground, stale snapshot) — silent when content is visible. */
-    fun reload() {
+    /**
+     * Automatic refresh (app start, foreground, stale snapshot) — silent when content is visible.
+     * [onlyIfChanged] (the return to the foreground) skips the download while the server
+     * shows no change and spaces are on screen; a queued reload always reads everything.
+     */
+    fun reload(onlyIfChanged: Boolean = false) {
         // No account, nothing to sync: the signed-out home never loads a space.
         if (_session.value == null) return
         if (reloading) {
@@ -721,7 +730,9 @@ class AppViewModel(
             return
         }
         reloadJob?.cancel()
-        reloadJob = viewModelScope.launch { reloadInternal(retryAttempted = false, manual = false) }
+        reloadJob = viewModelScope.launch {
+            reloadInternal(retryAttempted = false, manual = false, onlyIfChanged = onlyIfChanged)
+        }
     }
 
     /**
@@ -730,24 +741,29 @@ class AppViewModel(
      * show yet (no cached spaces) — a background sync with visible content
      * stays invisible instead of spinning in the pull-to-refresh indicator.
      */
-    private suspend fun reloadInternal(retryAttempted: Boolean, manual: Boolean) {
+    private suspend fun reloadInternal(retryAttempted: Boolean, manual: Boolean, onlyIfChanged: Boolean = false) {
         if (reloading) {
             reloadQueued = true
             return
         }
-        reloadOnce(retryAttempted, manual)
+        reloadOnce(retryAttempted, manual, onlyIfChanged)
         while (reloadQueued) {
             reloadQueued = false
             reloadOnce(retryAttempted = false, manual = false)
         }
     }
 
-    private suspend fun reloadOnce(retryAttempted: Boolean, manual: Boolean) {
+    private suspend fun reloadOnce(retryAttempted: Boolean, manual: Boolean, onlyIfChanged: Boolean = false) {
         reloading = true
         val showSpinner = manual || _browser.value.snapshot.spaces.isEmpty()
         try {
             _browser.value = _browser.value.copy(loading = showSpinner)
-            val fresh = browserRepository.refresh()
+            // Like iOS: the check only runs with spaces on screen.
+            val fresh = if (onlyIfChanged && !showSpinner) {
+                browserRepository.refreshIfChanged()
+            } else {
+                browserRepository.refresh()
+            }
             if (fresh.spaces.isEmpty()) {
                 // Sync worked but the account has no spaces: Zen Sync is
                 // likely not enabled on the desktop yet. Dedicated help state.
@@ -774,8 +790,11 @@ class AppViewModel(
                 browserRepository.setLastSpaceId(it)
             }
             FaviconLoader.prefetch(fresh)
+            // Only the fetch time differs: keep the published snapshot, so the
+            // state stays equal and nothing recomposes.
+            val current = _browser.value.snapshot
             _browser.value = _browser.value.copy(
-                snapshot = fresh,
+                snapshot = if (fresh.hasSameContent(current)) current else fresh,
                 selectedIndex = newIndex,
                 loading = false,
                 loadErrorRes = null,
@@ -793,7 +812,7 @@ class AppViewModel(
                         loadErrorRes = de.kjell.zencompanion.R.string.error_interrupted,
                     )
                     delay(700)
-                    reloadOnce(retryAttempted = true, manual = manual)
+                    reloadOnce(retryAttempted = true, manual = manual, onlyIfChanged = onlyIfChanged)
                     return
                 }
                 else -> {

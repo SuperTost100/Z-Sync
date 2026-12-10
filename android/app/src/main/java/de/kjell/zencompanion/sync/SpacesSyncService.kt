@@ -544,6 +544,33 @@ object SpacesSyncService {
         return fresh
     }
 
+    /** Collections a snapshot is built from: the records, the synced prefs and their keys. */
+    val snapshotCollections = listOf(collection, PREFS_COLLECTION, "crypto")
+
+    /**
+     * The quiet foreground refresh. It asks `GET /info/collections` first and
+     * returns the cached snapshot when `spaces`, `prefs` and `crypto` all
+     * still show the times it was read under (SPEC §7 "Change check").
+     * Anything else reads everything as [refresh] does: a failed or
+     * incomplete answer, a changed time, a cache written since, another
+     * sign-in or storage node. Collection keys are reused while `crypto` is
+     * unchanged and fetched again after any decrypt failure.
+     */
+    suspend fun refreshIfChanged(context: Context): ZenSpaces.ZenSnapshot {
+        if (AccountStore.isDemo(context)) return refresh(context)
+        val started = AccountStore.currentGeneration
+        var fetched: Pair<ZenSpaces.ZenSnapshot, SyncCollectionTimes?>? = null
+        val snapshot = AccountStore.withStorageRead(context, reusingKeys = true) { storage ->
+            val times = storage.times?.only(snapshotCollections)
+            val cached = times?.let { SnapshotCache.snapshotReadAt(it, started) }
+            cached ?: storage.read { loadSnapshot(client = it) }.also { fetched = it to times }
+        }
+        // A sign-out during the fetch already deleted the cache; don't refill it.
+        if (!AccountStore.isCurrent(started)) throw SyncError.NotSignedIn
+        fetched?.let { (fresh, times) -> SnapshotCache.cache(fresh, started, times) }
+        return snapshot
+    }
+
     // MARK: - Write
 
     /**

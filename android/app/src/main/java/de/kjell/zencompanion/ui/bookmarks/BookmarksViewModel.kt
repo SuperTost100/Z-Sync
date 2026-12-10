@@ -182,12 +182,16 @@ internal class BookmarksState(
         active = isActive
     }
 
-    /** Pull-to-refresh: Zen re-reads from the server, Custom re-reads the file. */
-    fun refresh() {
+    /**
+     * Pull-to-refresh: Zen re-reads from the server, Custom re-reads the file.
+     * [onlyIfChanged] (the page coming on screen) skips the Zen download while
+     * the server shows no change.
+     */
+    fun refresh(onlyIfChanged: Boolean = false) {
         if (source == BookmarksSource.LOCAL) {
             scope.launch { load(fetchNetwork = false) }
         } else {
-            fetch()
+            fetch(onlyIfChanged)
         }
     }
 
@@ -323,7 +327,7 @@ internal class BookmarksState(
 
     // MARK: - Internals
 
-    private fun fetch() {
+    private fun fetch(onlyIfChanged: Boolean = false) {
         fetchJob?.cancel()
         val generation = ++fetchGeneration
         _state.value = _state.value.copy(loading = true, errorRes = null)
@@ -337,7 +341,12 @@ internal class BookmarksState(
                 var attempts = 0
                 while (true) {
                     val writes = writeGeneration
-                    val tree = BookmarksSyncService.fetchTree(context)
+                    // A retry after a write reads everything.
+                    val tree = if (onlyIfChanged && attempts == 0) {
+                        BookmarksSyncService.fetchTreeIfChanged(context)
+                    } else {
+                        BookmarksSyncService.fetchTree(context)
+                    }
                     if (generation != fetchGeneration) return@launch
                     if (writes != writeGeneration) {
                         attempts++

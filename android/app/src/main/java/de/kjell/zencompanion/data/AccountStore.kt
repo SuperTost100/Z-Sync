@@ -7,10 +7,13 @@ import androidx.security.crypto.MasterKey
 import de.kjell.zencompanion.sync.FxAClient
 import de.kjell.zencompanion.sync.FxACrypto
 import de.kjell.zencompanion.sync.SyncClient
+import de.kjell.zencompanion.sync.SyncCollectionTimes
+import de.kjell.zencompanion.sync.SyncCrypto
 import de.kjell.zencompanion.sync.SyncError
 import de.kjell.zencompanion.sync.SyncHttpTransport
 import de.kjell.zencompanion.sync.TokenServerCreds
 import de.kjell.zencompanion.sync.UrlConnectionTransport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -138,6 +141,7 @@ object AccountStore {
             secureStoreResolved = false
             cachedSnapshot = null
             cachedCreds = null
+            lastKeys = null
         }
     }
 
@@ -234,6 +238,7 @@ object AccountStore {
         synchronized(this) {
             generation++
             cachedCreds = null
+            lastKeys = null
             cachedSnapshot = snapshot
         }
     }
@@ -328,6 +333,7 @@ object AccountStore {
             generation++
             cachedSnapshot = null
             cachedCreds = null
+            lastKeys = null
             // Always remove the persisted key, even when no instance was
             // created in this process yet.
             runCatching { securePrefs(context)?.remove(KEY_ACCOUNT) }
@@ -344,14 +350,24 @@ object AccountStore {
     suspend fun connect(context: Context): SyncClient = withContext(Dispatchers.IO) {
         // Blocking HttpURLConnection work (FxA credential refresh, crypto/keys
         // fetch) must never run on the caller's Main dispatcher.
+        val session = syncSession(context)
+        SyncClient(creds = session.creds, kB = session.kB, transport = syncTransport)
+    }
+
+    private class SyncSession(val creds: TokenServerCreds, val kB: ByteArray, val generation: Int)
+
+    /**
+     * The signed-in account's sync key and token-server credentials that are
+     * still valid, fetched again when the cached ones are about to expire.
+     * Blocks on the network: call it on [Dispatchers.IO].
+     */
+    private suspend fun syncSession(context: Context): SyncSession {
         val started = currentGeneration
         val account = load(context)?.takeUnless { it.isDemo } ?: throw SyncError.NotSignedIn
         val kB = FxACrypto.unhex(account.kBHex)
 
         val existing = credsMutex.withLock { cachedCreds?.takeIf { it.expiresAtMillis > System.currentTimeMillis() + 45_000 } }
-        if (existing != null) {
-            return@withContext SyncClient(creds = existing, kB = kB, transport = syncTransport)
-        }
+        if (existing != null) return SyncSession(existing, kB, started)
 
         val fxa = FxAClient(transport = authTransport)
         val creds = fxa.syncCredentials(sessionToken = account.sessionTokenHex, kB = kB)
@@ -362,7 +378,133 @@ object AccountStore {
             }
         }
         if (!published) throw SyncError.NotSignedIn
-        SyncClient(creds = creds, kB = kB, transport = syncTransport)
+        return SyncSession(creds, kB, started)
+    }
+
+    /**
+     * Like [withClient], but [operation] first gets what
+     * `GET /info/collections` reports, before anything else is read, so it
+     * can tell whether the data it cached last time is still current (SPEC
+     * §7 "Change check"). It reads through [StorageRead.read], which fetches
+     * `crypto/keys` only when it has to. A 401 runs [operation] once more
+     * with fresh credentials, as in [withClient], so it must only read.
+     */
+    suspend fun <T> withStorageRead(
+        context: Context,
+        reusingKeys: Boolean,
+        operation: suspend (StorageRead) -> T,
+    ): T {
+        val generation = currentGeneration
+        return try {
+            try {
+                operation(storageRead(context, reusingKeys))
+            } catch (_: SyncError.Unauthorized) {
+                invalidateCreds()
+                operation(storageRead(context, reusingKeys))
+            }
+        } catch (e: Throwable) {
+            reportIfSessionInvalid(e, generation)
+            throw e
+        }
+    }
+
+    private suspend fun storageRead(context: Context, reusingKeys: Boolean): StorageRead =
+        withContext(Dispatchers.IO) {
+            val session = syncSession(context)
+            val times = try {
+                SyncCollectionTimes(
+                    endpoint = session.creds.apiEndpoint,
+                    modified = SyncClient.infoCollections(session.creds, syncTransport),
+                )
+            } catch (e: SyncError.Unauthorized) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // The check is only a shortcut: without it everything is read.
+                android.util.Log.i("AccountStore", "info/collections failed; reading everything")
+                null
+            }
+            StorageRead(times, session.creds, session.kB, session.generation, reusingKeys)
+        }
+
+    /** One read of the storage server, planned after `GET /info/collections`. */
+    class StorageRead internal constructor(
+        /**
+         * What `GET /info/collections` reported before the read, or null when
+         * that request failed: then nothing can be known to be unchanged.
+         */
+        val times: SyncCollectionTimes?,
+        private val creds: TokenServerCreds,
+        private val kB: ByteArray,
+        private val generation: Int,
+        private val reusingKeys: Boolean,
+    ) {
+        /**
+         * Runs [operation] with a client. With `reusingKeys`, the collection
+         * keys of the last read are used again while `crypto` still shows the
+         * time they were fetched under; a record that fails to decrypt with
+         * them drops them and runs [operation] again with keys fetched fresh,
+         * as a new client would. [operation] must only read.
+         */
+        suspend fun <T> read(operation: suspend (SyncClient) -> T): T {
+            val cryptoTime = if (reusingKeys) times?.modified?.get("crypto") else null
+            val kept = cryptoTime?.let { AccountStore.keptKeys(generation, creds.apiEndpoint, it) }
+            if (kept != null) {
+                val client = SyncClient(creds, kept.defaultKeys, kept.collectionKeys, AccountStore.syncTransport)
+                val result = try {
+                    Result.success(operation(client))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
+                val keysFailed = client.hadDecryptFailure || result.exceptionOrNull() is SyncError.Crypto
+                if (!keysFailed) return result.getOrThrow()
+                AccountStore.dropKeptKeys()
+            }
+            val client = withContext(Dispatchers.IO) {
+                SyncClient(creds = creds, kB = kB, transport = AccountStore.syncTransport)
+            }
+            if (cryptoTime != null) {
+                val (defaultKeys, collectionKeys) = client.keyBundles
+                AccountStore.keepKeys(KeptKeys(generation, creds.apiEndpoint, cryptoTime, defaultKeys, collectionKeys))
+            }
+            return operation(client)
+        }
+    }
+
+    /**
+     * Collection keys from the last checked read, tied to the sign-in, the
+     * storage node and the `crypto` time they were fetched under. Memory
+     * only, like the token-server credentials.
+     */
+    private class KeptKeys(
+        val generation: Int,
+        val endpoint: String,
+        val cryptoTime: Double,
+        val defaultKeys: SyncCrypto.KeyBundle,
+        val collectionKeys: Map<String, SyncCrypto.KeyBundle>,
+    )
+
+    private var lastKeys: KeptKeys? = null
+
+    private fun keptKeys(generation: Int, endpoint: String, cryptoTime: Double): KeptKeys? =
+        synchronized(this) {
+            lastKeys?.takeIf {
+                it.generation == generation && it.endpoint == endpoint && it.cryptoTime == cryptoTime
+            }
+        }
+
+    private fun keepKeys(kept: KeptKeys) {
+        synchronized(this) {
+            // Signed out or switched accounts while the keys were fetched.
+            if (generation == kept.generation) lastKeys = kept
+        }
+    }
+
+    private fun dropKeptKeys() {
+        synchronized(this) { lastKeys = null }
     }
 
     /**
