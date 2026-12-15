@@ -218,3 +218,81 @@ final class FaviconPrivateHostTests: XCTestCase {
         XCTAssertFalse(FaviconLoader.isPrivateHost("news.ycombinator.com"))
     }
 }
+
+final class FaviconUnreachableHostTests: XCTestCase {
+    private var clock = Date(timeIntervalSince1970: 1_000_000)
+    private var network: String? = "cellular"
+
+    private func tempFile() -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    private func hosts(_ file: URL) -> UnreachableHosts {
+        UnreachableHosts(file: file, now: { [unowned self] in clock }, network: { [unowned self] in network })
+    }
+
+    /// A tailnet name is only reachable on that tailnet: Google's service cannot see it.
+    func testTailnetNamesArePrivate() {
+        XCTAssertTrue(FaviconLoader.isPrivateHost("devbox.taild168f5.ts.net"))
+        XCTAssertTrue(FaviconLoader.isPrivateHost("100.82.235.102"))
+        XCTAssertFalse(FaviconLoader.isPrivateHost("tailscale.com"))
+    }
+
+    /// Off the home network a LAN or tailnet host never answers. It used to be
+    /// asked again, and waited out, at every launch.
+    func testAHostThatDidNotAnswerIsLeftAloneAcrossLaunches() {
+        let file = tempFile()
+        hosts(file).remember("192.168.188.50")
+
+        let nextLaunch = hosts(file)
+        XCTAssertTrue(nextLaunch.contains("192.168.188.50"))
+        XCTAssertFalse(nextLaunch.contains("devbox.taild168f5.ts.net"))
+    }
+
+    func testItIsAskedAgainAfterAnHour() {
+        let memory = hosts(tempFile())
+        memory.remember("192.168.188.50")
+        clock += UnreachableHosts.ttl - 1
+        XCTAssertTrue(memory.contains("192.168.188.50"))
+        clock += 1
+        XCTAssertFalse(memory.contains("192.168.188.50"))
+    }
+
+    /// Home Wi-Fi, or the VPN switched on, may reach the host.
+    func testAnotherNetworkAsksAgain() {
+        let memory = hosts(tempFile())
+        memory.remember("devbox.taild168f5.ts.net")
+        network = "other,wifi"
+        XCTAssertFalse(memory.contains("devbox.taild168f5.ts.net"))
+        network = "cellular"
+        XCTAssertTrue(memory.contains("devbox.taild168f5.ts.net"))
+    }
+
+    /// Not knowing the network, a miss cannot be told apart from being offline.
+    func testAnUnknownNetworkRemembersNothing() {
+        let memory = hosts(tempFile())
+        network = nil
+        memory.remember("192.168.188.50")
+        network = "cellular"
+        XCTAssertFalse(memory.contains("192.168.188.50"))
+    }
+
+    func testSignOutForgetsEverything() {
+        let file = tempFile()
+        hosts(file).remember("192.168.188.50")
+        hosts(file).removeAll()
+        XCTAssertFalse(hosts(file).contains("192.168.188.50"))
+    }
+
+    func testOnlyAnUnreachableHostCounts() {
+        for code: URLError.Code in [.timedOut, .cannotFindHost, .cannotConnectToHost, .appTransportSecurityRequiresSecureConnection] {
+            XCTAssertTrue(UnreachableHosts.isUnreachable(URLError(code)), "\(code)")
+        }
+        for code: URLError.Code in [.notConnectedToInternet, .networkConnectionLost, .cancelled, .badServerResponse] {
+            XCTAssertFalse(UnreachableHosts.isUnreachable(URLError(code)), "\(code)")
+        }
+        XCTAssertFalse(UnreachableHosts.isUnreachable(nil))
+    }
+}

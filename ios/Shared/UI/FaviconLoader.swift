@@ -1,4 +1,5 @@
 import ImageIO
+import Network
 import UIKit
 
 struct FaviconRequest: Hashable {
@@ -159,6 +160,7 @@ final class FaviconLoader: @unchecked Sendable {
             if let file = Self.indexFile { try? FileManager.default.removeItem(at: file) }
         }
         if let dir = Self.storeDir { try? FileManager.default.removeItem(at: dir) }
+        Self.unreachable.removeAll()
     }
 
     /// Puts a bundled icon in the memory cache for a page, so a view that
@@ -213,6 +215,8 @@ final class FaviconLoader: @unchecked Sendable {
         guard !requests.isEmpty else { return }
         lock.withLock { failed.removeAll() }
         pruneIndex(keeping: requests)
+        // Learn the network before the first request asks for it.
+        _ = NetworkKind.current()
         Task.detached(priority: .utility) {
             await withTaskGroup(of: Void.self) { group in
                 var iterator = requests.makeIterator()
@@ -314,7 +318,27 @@ final class FaviconLoader: @unchecked Sendable {
 
     /// Capped GET (512 KB, capped while streaming) with no cookies.
     private static func fetchBytes(_ url: URL) async -> Data? {
-        await CappedDataFetcher(limit: maxIconBytes).fetch(url, userAgent: browserUserAgent, timeout: 12)
+        let host = privateHost(of: url)
+        if let host, unreachable.contains(host) { return nil }
+        let fetcher = CappedDataFetcher(limit: maxIconBytes)
+        let data = await fetcher.fetch(url, userAgent: browserUserAgent, timeout: host == nil ? 12 : privateTimeout)
+        if let host, UnreachableHosts.isUnreachable(fetcher.error) { unreachable.remember(host) }
+        return data
+    }
+
+    /// Private and local hosts that did not answer. Off the home network or
+    /// the tailnet they never do, and each lookup used to wait out the full
+    /// timeout again on every launch and every return to the app.
+    static let unreachable = UnreachableHosts(file: cachesFile("zen-favicon-unreachable.json"))
+
+    /// A host on the network the phone is on answers at once; one that is not
+    /// there never does.
+    private static let privateTimeout: TimeInterval = 3
+
+    /// The host of [url] when it is a private or local one, else nil.
+    private static func privateHost(of url: URL) -> String? {
+        guard let host = url.host?.lowercased(), isPrivateHost(host) else { return nil }
+        return host
     }
 
     private static func isSvgData(_ dataURL: String) -> Bool {
@@ -364,7 +388,7 @@ final class FaviconLoader: @unchecked Sendable {
         return String(data: data, encoding: .utf8)
     }
 
-    /// Loopback, RFC1918/LAN, `.local`/`.internal` and single-label hosts: keep off Google.
+    /// Loopback, RFC1918/LAN, tailnet, `.local`/`.internal` and single-label hosts: keep off Google.
     static func isPrivateHost(_ host: String) -> Bool {
         var h = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
         // A fully-qualified name can carry the root dot ("printer.local."), so drop
@@ -381,7 +405,8 @@ final class FaviconLoader: @unchecked Sendable {
             return true
         }
         if h.contains(":") { return true }
-        let suffixes = [".local", ".internal", ".lan", ".home", ".home.arpa", ".localhost"]
+        // `.ts.net`: a Tailscale tailnet name, only reachable on that tailnet.
+        let suffixes = [".local", ".internal", ".lan", ".home", ".home.arpa", ".localhost", ".ts.net"]
         if suffixes.contains(where: { h.hasSuffix($0) }) { return true }
         return !h.contains(".")
     }
@@ -433,9 +458,11 @@ final class FaviconLoader: @unchecked Sendable {
         resolved = object
     }
 
-    private static var indexFile: URL? {
+    private static var indexFile: URL? { cachesFile("zen-favicon-index.json") }
+
+    private static func cachesFile(_ name: String) -> URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("zen-favicon-index.json")
+            .appendingPathComponent(name)
     }
 
     /// Raster-only fetch (direct URL, logo service): disk cache, then network.
@@ -517,7 +544,12 @@ final class FaviconLoader: @unchecked Sendable {
     /// Stops after 64KB. Icon links sit in `<head>`; a synced tab must not
     /// download the whole page the user never opened here.
     private static func fetchDocument(_ url: URL) async -> (html: String, finalURL: URL)? {
-        await DocumentPrefixFetcher().fetch(url, userAgent: browserUserAgent)
+        let host = privateHost(of: url)
+        if let host, unreachable.contains(host) { return nil }
+        let fetcher = DocumentPrefixFetcher()
+        let document = await fetcher.fetch(url, userAgent: browserUserAgent, timeout: host == nil ? 5 : privateTimeout)
+        if let host, UnreachableHosts.isUnreachable(fetcher.error) { unreachable.remember(host) }
+        return document
     }
 
     /// A browser UA: many sites omit icon links for clients that do not look like a browser.
@@ -532,6 +564,8 @@ private final class CappedDataFetcher: NSObject, URLSessionDataDelegate, @unchec
     private var data = Data()
     private var accepted = false
     private let limit: Int
+    /// Why the request failed, once it has.
+    private(set) var error: Error?
 
     init(limit: Int) { self.limit = limit }
 
@@ -546,11 +580,15 @@ private final class CappedDataFetcher: NSObject, URLSessionDataDelegate, @unchec
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         var request = URLRequest(url: url)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        // Icons wait for the page the reader is loading, not the other way round.
+        request.networkServiceType = .background
         let payload: Data? = await withCheckedContinuation { continuation in
             lock.lock()
             self.continuation = continuation
             lock.unlock()
-            session.dataTask(with: request).resume()
+            let task = session.dataTask(with: request)
+            task.priority = URLSessionTask.lowPriority
+            task.resume()
         }
         session.finishTasksAndInvalidate()
         return payload
@@ -587,6 +625,7 @@ private final class CappedDataFetcher: NSObject, URLSessionDataDelegate, @unchec
         let continuation = self.continuation
         self.continuation = nil
         let payload: Data? = accepted && !data.isEmpty ? data : nil
+        self.error = error
         lock.unlock()
         continuation?.resume(returning: payload)
     }
@@ -601,11 +640,13 @@ private final class DocumentPrefixFetcher: NSObject, URLSessionDataDelegate, @un
     private var finalURL: URL?
     private var accepted = false
     private let limit = 65_536
+    /// Why the request failed, once it has.
+    private(set) var error: Error?
 
-    func fetch(_ url: URL, userAgent: String) async -> (html: String, finalURL: URL)? {
+    func fetch(_ url: URL, userAgent: String, timeout: TimeInterval) async -> (html: String, finalURL: URL)? {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 5
-        config.timeoutIntervalForResource = 8
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout + 3
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -613,11 +654,14 @@ private final class DocumentPrefixFetcher: NSObject, URLSessionDataDelegate, @un
         var request = URLRequest(url: url)
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+        request.networkServiceType = .background
         let payload: (html: String, finalURL: URL)? = await withCheckedContinuation { continuation in
             lock.lock()
             self.continuation = continuation
             lock.unlock()
-            session.dataTask(with: request).resume()
+            let task = session.dataTask(with: request)
+            task.priority = URLSessionTask.lowPriority
+            task.resume()
         }
         session.finishTasksAndInvalidate()
         return payload
@@ -670,7 +714,114 @@ private final class DocumentPrefixFetcher: NSObject, URLSessionDataDelegate, @un
         } else {
             payload = nil
         }
+        self.error = error
         lock.unlock()
         continuation?.resume(returning: payload)
+    }
+}
+
+/// Private and local hosts that did not answer an icon request, so the next
+/// launch does not wait on them again. A host is left alone for [ttl] on the
+/// network it failed on; on another network (home Wi-Fi after cellular, or
+/// with a VPN such as Tailscale switched on) it is asked again. Kept on disk,
+/// because most launches start a new process.
+final class UnreachableHosts: @unchecked Sendable {
+    /// Shorter than any cache of a real answer: the host may be back soon.
+    static let ttl: TimeInterval = 60 * 60
+
+    private let file: URL?
+    private let now: () -> Date
+    private let network: () -> String?
+    private let lock = NSLock()
+    /// "network|host" → when it failed.
+    private var failed: [String: Date]?
+
+    init(file: URL?, now: @escaping () -> Date = Date.init, network: @escaping () -> String? = NetworkKind.current) {
+        self.file = file
+        self.now = now
+        self.network = network
+    }
+
+    func contains(_ host: String) -> Bool {
+        guard let network = network() else { return false }
+        return lock.withLock {
+            guard let when = loaded()["\(network)|\(host)"] else { return false }
+            return now().timeIntervalSince(when) < Self.ttl
+        }
+    }
+
+    func remember(_ host: String) {
+        // Not knowing the network, the miss cannot be told apart from being offline.
+        guard let network = network() else { return }
+        lock.withLock {
+            let at = now()
+            var entries = loaded().filter { at.timeIntervalSince($0.value) < Self.ttl }
+            entries["\(network)|\(host)"] = at
+            failed = entries
+            guard let file else { return }
+            let object = entries.mapValues { $0.timeIntervalSince1970 }
+            if let data = try? JSONSerialization.data(withJSONObject: object) {
+                try? data.write(to: file, options: .atomic)
+            }
+        }
+    }
+
+    func removeAll() {
+        lock.withLock {
+            failed = [:]
+            if let file { try? FileManager.default.removeItem(at: file) }
+        }
+    }
+
+    /// Call with the lock held.
+    private func loaded() -> [String: Date] {
+        if let failed { return failed }
+        var entries: [String: Date] = [:]
+        if let file, let data = try? Data(contentsOf: file),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Double] {
+            entries = object.mapValues { Date(timeIntervalSince1970: $0) }
+        }
+        failed = entries
+        return entries
+    }
+
+    /// The host could not be reached: no answer in time, no such name, no
+    /// route, a refused connection, or a connection the phone will not make
+    /// (plain http, a certificate it does not trust). Being offline, a dropped
+    /// connection or a cancelled request say nothing about the host.
+    static func isUnreachable(_ error: Error?) -> Bool {
+        guard let error = error as? URLError else { return false }
+        switch error.code {
+        case .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+             .appTransportSecurityRequiresSecureConnection, .secureConnectionFailed,
+             .serverCertificateUntrusted, .serverCertificateHasUnknownRoot,
+             .serverCertificateHasBadDate, .serverCertificateNotYetValid:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+/// The kinds of network the phone is on now, such as "cellular" or
+/// "other,wifi" (a VPN shows as "other"); nil while that is not known yet or
+/// the phone is offline.
+enum NetworkKind {
+    private static let lock = NSLock()
+    private static var latest: String?
+    private static let monitor: NWPathMonitor = {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { path in
+            let kinds = Set(path.availableInterfaces.map { "\($0.type)" })
+            let kind = path.status == .satisfied && !kinds.isEmpty ? kinds.sorted().joined(separator: ",") : nil
+            lock.withLock { latest = kind }
+        }
+        monitor.start(queue: DispatchQueue(label: "de.kjell.zencompanion.network-kind", qos: .utility))
+        return monitor
+    }()
+
+    static func current() -> String? {
+        _ = monitor
+        return lock.withLock { latest }
     }
 }
