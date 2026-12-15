@@ -3,17 +3,20 @@ package de.kjell.zencompanion
 import de.kjell.zencompanion.data.BlockCategory
 import de.kjell.zencompanion.data.BlockList
 import de.kjell.zencompanion.data.ContentBlockingSettings
+import de.kjell.zencompanion.data.CookieBannerMode
 import de.kjell.zencompanion.data.CosmeticFilters
 import de.kjell.zencompanion.data.CosmeticPayload
 import de.kjell.zencompanion.data.COSMETIC_LOADING
 import de.kjell.zencompanion.data.FilterList
 import de.kjell.zencompanion.data.FilterListUpdates
+import de.kjell.zencompanion.data.ListSnapshot
 import de.kjell.zencompanion.data.blockingCategory
 import de.kjell.zencompanion.data.blockingSiteKey
 import de.kjell.zencompanion.data.cosmeticCSS
 import de.kjell.zencompanion.ui.browser.COSMETIC_SCRIPT
 import de.kjell.zencompanion.ui.browser.consentScriptSource
 import org.json.JSONArray
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -59,7 +62,7 @@ class ContentBlockingTests {
         settings = settings.withSite(BlockCategory.TRACKERS, "news.example", false)
         assertTrue(settings.allOffFor("news.example"))
 
-        val nothingOn = ContentBlockingSettings(ads = false, trackers = false, cookieBanners = false)
+        val nothingOn = ContentBlockingSettings(ads = false, trackers = false, cookieBannerMode = CookieBannerMode.OFF)
         assertFalse(nothingOn.allOffFor("news.example"))
     }
 
@@ -132,6 +135,17 @@ class ContentBlockingTests {
     }
 
     @Test
+    fun publishingListsStartsAFreshMatchCache() {
+        val old = ListSnapshot(emptyMap())
+        val blocker = BlockList.parse("[Adblock Plus 2.0]\n||ads.example^\n")
+        val published = ListSnapshot(old.lists + ("easylist" to blocker))
+        // A lookup still holding the old snapshot caches its miss there,
+        // without hiding the newly published list's verdict.
+        assertEquals(emptyList<String>(), old.matching("ads.example", "news.example"))
+        assertEquals(listOf("easylist"), published.matching("ads.example", "news.example"))
+    }
+
+    @Test
     fun bundledListWinsWhenTheDownloadIsOlder() {
         val bundled = parsedList("202611010000")
         val older = parsedList("202610242150")
@@ -162,6 +176,47 @@ class ContentBlockingTests {
         assertTrue(script.contains("""var skip = ["a.example","b.example","xy"];"""))
         assertTrue(script.contains("BUNDLE();"))
         assertTrue(script.trim().endsWith("})();"))
+    }
+
+    @Test
+    fun acceptTurnsTheBundledScriptToOptIn() {
+        // The real bundle: a later one without these strings must fail here,
+        // not quietly keep declining.
+        val bundle = File("src/main/assets/content-blocking/autoconsent.js").readText()
+        val notImplemented =
+            """optIn(){throw new Error("Not Implemented")}openCmp(){throw new Error("Not Implemented")}async test(){let e=this.getTargetButton()"""
+        assertTrue(bundle.contains("""autoAction:"optOut",isMainWorld"""))
+        assertTrue(bundle.contains(notImplemented))
+
+        val decline = consentScriptSource(bundle, emptySet(), CookieBannerMode.DECLINE)
+        assertTrue(decline.contains(bundle))
+
+        val accept = consentScriptSource(bundle, emptySet(), CookieBannerMode.ACCEPT)
+        assertTrue(accept.contains("""autoAction:"optIn",isMainWorld"""))
+        assertFalse(accept.contains("""autoAction:"optOut",isMainWorld"""))
+        assertFalse(accept.contains(notImplemented))
+        assertTrue(accept.contains("""i.regexClassification==="accept""""))
+    }
+
+    @Test
+    fun theOldCookieSwitchBecomesAMode() {
+        assertEquals(CookieBannerMode.DECLINE, CookieBannerMode.fromStorage(null, null))
+        assertEquals(CookieBannerMode.DECLINE, CookieBannerMode.fromStorage(null, legacySwitch = true))
+        assertEquals(CookieBannerMode.OFF, CookieBannerMode.fromStorage(null, legacySwitch = false))
+        // A stored mode wins over the switch it replaced.
+        assertEquals(CookieBannerMode.ACCEPT, CookieBannerMode.fromStorage("accept", legacySwitch = false))
+        assertEquals(CookieBannerMode.OFF, CookieBannerMode.fromStorage("bogus", legacySwitch = false))
+    }
+
+    @Test
+    fun everyModeButOffHandlesBannersAndASiteCanOptOut() {
+        val accept = ContentBlockingSettings(cookieBannerMode = CookieBannerMode.ACCEPT)
+        assertTrue(accept.isOn(BlockCategory.COOKIE_BANNERS))
+        assertFalse(
+            accept.withSite(BlockCategory.COOKIE_BANNERS, "news.example", on = false)
+                .isOn(BlockCategory.COOKIE_BANNERS, "news.example"),
+        )
+        assertFalse(accept.copy(cookieBannerMode = CookieBannerMode.OFF).isOn(BlockCategory.COOKIE_BANNERS))
     }
 
     @Test

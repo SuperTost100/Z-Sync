@@ -21,6 +21,7 @@ import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -30,6 +31,29 @@ enum class BlockCategory(internal val storageKey: String) {
     ADS("ads"),
     TRACKERS("trackers"),
     COOKIE_BANNERS("cookie_banners"),
+}
+
+/** What the app does with a cookie banner it finds by itself. */
+enum class CookieBannerMode(internal val storageValue: String) {
+    /** Answer "Reject all", as the switch did before the choice existed. */
+    DECLINE("decline"),
+
+    /** Answer "Accept all". */
+    ACCEPT("accept"),
+
+    /** Leave the banner to the reader. */
+    OFF("off"),
+    ;
+
+    internal companion object {
+        /**
+         * The stored three-way choice. The switch it replaced saved a Boolean:
+         * on was "decline", its only action. A stored mode wins.
+         */
+        fun fromStorage(stored: String?, legacySwitch: Boolean?): CookieBannerMode =
+            entries.firstOrNull { it.storageValue == stored }
+                ?: if (legacySwitch == false) OFF else DECLINE
+    }
 }
 
 /** The key a site's own switches are stored under: the host without `www.`. */
@@ -42,7 +66,7 @@ fun blockingSiteKey(host: String): String = host.lowercase().trimEnd('.').remove
 data class ContentBlockingSettings(
     val ads: Boolean = true,
     val trackers: Boolean = true,
-    val cookieBanners: Boolean = true,
+    val cookieBannerMode: CookieBannerMode = CookieBannerMode.DECLINE,
     /**
      * Hides the page elements EasyList names, not just the requests: the empty
      * boxes ads leave behind. Follows the ads switch.
@@ -53,7 +77,7 @@ data class ContentBlockingSettings(
     fun isOn(category: BlockCategory): Boolean = when (category) {
         BlockCategory.ADS -> ads
         BlockCategory.TRACKERS -> trackers
-        BlockCategory.COOKIE_BANNERS -> cookieBanners
+        BlockCategory.COOKIE_BANNERS -> cookieBannerMode != CookieBannerMode.OFF
     }
 
     /** On in Settings and not turned off for the site of [host]. */
@@ -63,7 +87,8 @@ data class ContentBlockingSettings(
     fun with(category: BlockCategory, on: Boolean): ContentBlockingSettings = when (category) {
         BlockCategory.ADS -> copy(ads = on)
         BlockCategory.TRACKERS -> copy(trackers = on)
-        BlockCategory.COOKIE_BANNERS -> copy(cookieBanners = on)
+        BlockCategory.COOKIE_BANNERS ->
+            copy(cookieBannerMode = if (on) CookieBannerMode.DECLINE else CookieBannerMode.OFF)
     }
 
     fun withSite(category: BlockCategory, host: String, on: Boolean): ContentBlockingSettings {
@@ -90,7 +115,10 @@ internal class ContentBlockingStore(context: Context) {
     fun load(): ContentBlockingSettings = ContentBlockingSettings(
         ads = prefs.getBoolean(key(BlockCategory.ADS), true),
         trackers = prefs.getBoolean(key(BlockCategory.TRACKERS), true),
-        cookieBanners = prefs.getBoolean(key(BlockCategory.COOKIE_BANNERS), true),
+        cookieBannerMode = CookieBannerMode.fromStorage(
+            stored = prefs.getString(KEY_COOKIE_MODE, null),
+            legacySwitch = key(BlockCategory.COOKIE_BANNERS).takeIf(prefs::contains)?.let { prefs.getBoolean(it, true) },
+        ),
         cosmetic = prefs.getBoolean(KEY_COSMETIC, true),
         offForSites = BlockCategory.entries.associateWith { category ->
             prefs.getStringSet(siteKey(category), emptySet()).orEmpty().toSet()
@@ -100,17 +128,13 @@ internal class ContentBlockingStore(context: Context) {
     fun save(settings: ContentBlockingSettings) {
         prefs.edit().apply {
             putBoolean(KEY_COSMETIC, settings.cosmetic)
+            putString(KEY_COOKIE_MODE, settings.cookieBannerMode.storageValue)
             BlockCategory.entries.forEach { category ->
                 putBoolean(key(category), settings.isOn(category))
                 putStringSet(siteKey(category), settings.offForSites[category].orEmpty())
             }
         }.apply()
     }
-
-    /** Whether the setup question was answered. */
-    var asked: Boolean
-        get() = prefs.getBoolean(KEY_ASKED, false)
-        set(value) = prefs.edit().putBoolean(KEY_ASKED, value).apply()
 
     /** What the last check of one list left behind. */
     fun listState(id: String): FilterListState = FilterListState(
@@ -135,8 +159,8 @@ internal class ContentBlockingStore(context: Context) {
 
     private companion object {
         const val PREFS = "content_blocking"
-        const val KEY_ASKED = "setup_asked"
         const val KEY_COSMETIC = "cosmetic"
+        const val KEY_COOKIE_MODE = "cookie_banner_mode"
     }
 }
 
@@ -299,13 +323,13 @@ object ContentBlocking {
     private val _settings = MutableStateFlow(ContentBlockingSettings())
     val settings: StateFlow<ContentBlockingSettings> = _settings.asStateFlow()
 
-    private val _asked = MutableStateFlow(true)
-    /** False until the setup question was answered. */
-    val asked: StateFlow<Boolean> = _asked.asStateFlow()
-
-    /** One parsed list per filter list id: a category can hold several lists. */
+    /**
+     * One parsed list per filter list id: a category can hold several lists.
+     * The match cache belongs to the snapshot, so publishing new lists and
+     * dropping stale matches are one atomic swap.
+     */
     @Volatile
-    private var lists: Map<String, BlockList> = emptyMap()
+    private var published = ListSnapshot(emptyMap())
 
     /**
      * The ad list's element rules, parsed off the main thread whenever the
@@ -338,7 +362,6 @@ object ContentBlocking {
         val app = context.applicationContext
         val store = ContentBlockingStore(app).also { store = it }
         _settings.value = store.load()
-        _asked.value = store.asked
         scope.launch {
             var superseded = false
             try {
@@ -360,20 +383,18 @@ object ContentBlocking {
         store?.save(settings)
     }
 
-    /** The answer to the setup question: the three switches, saved at once. */
-    fun answerSetup(settings: ContentBlockingSettings) {
-        update(settings)
-        store?.asked = true
-        _asked.value = true
-    }
-
     /** The category that blocks [requestHost] on a page from [pageHost], if any. */
     fun blockedCategory(requestHost: String, pageHost: String?, settings: ContentBlockingSettings): BlockCategory? {
         // Asked on a WebView network thread, never the main one.
         if (launchLoad.count > 0 && (settings.ads || settings.trackers)) {
             launchLoad.await(LAUNCH_LOAD_WAIT_SECONDS, TimeUnit.SECONDS)
         }
-        return blockingCategory(lists, requestHost, pageHost, settings)
+        val matching = published.matching(requestHost, pageHost)
+        for (id in matching) {
+            val category = FilterList.byId[id]?.category ?: continue
+            if (settings.isOn(category, pageHost)) return category
+        }
+        return null
     }
 
     /**
@@ -489,8 +510,9 @@ object ContentBlocking {
         synchronized(publishLock) {
             if (generation != loadGeneration.get()) return false
             // A list that can't be read keeps the one in memory, so blocking
-            // never lapses while a new copy is prepared.
-            lists = lists + parsed.lists
+            // never lapses while a new copy is prepared. The new snapshot
+            // brings a fresh match cache, so no old verdict survives.
+            published = ListSnapshot(published.lists + parsed.lists)
             // The element rules are swapped only once the new ones are parsed,
             // so a failed read leaves the previous ones in use.
             cosmetic?.let { cosmeticRules = it }
@@ -637,6 +659,38 @@ internal fun blockingCategory(
     }
     return null
 }
+
+/** Ids of the lists in [lists] that block [requestHost], whatever the switches say. */
+internal fun matchingLists(lists: Map<String, BlockList>, requestHost: String, pageHost: String?): List<String> =
+    lists.filter { (_, list) -> list.blocks(requestHost, pageHost) }.keys.toList()
+
+/**
+ * The lists in use together with the match cache built for that exact
+ * snapshot. A page asks about the same few hosts again and again (every image
+ * of one CDN), and a list check walks every suffix of the host through every
+ * list, so the answer is kept. It holds what the lists say, not what the
+ * switches allow: a switch change needs no flush. Publishing new lists swaps
+ * the whole snapshot, so a lookup still holding the old one writes only into
+ * the old cache.
+ */
+internal class ListSnapshot(val lists: Map<String, BlockList>) {
+    private val matchCache = ConcurrentHashMap<HostPair, List<String>>()
+
+    private data class HostPair(val request: String, val page: String?)
+
+    fun matching(requestHost: String, pageHost: String?): List<String> {
+        val key = HostPair(requestHost, pageHost)
+        return matchCache[key] ?: matchingLists(lists, requestHost, pageHost).also {
+            // Bounded: a long session visits many hosts, and the common ones
+            // refill at once.
+            if (matchCache.size >= MATCH_CACHE_LIMIT) matchCache.clear()
+            matchCache[key] = it
+        }
+    }
+}
+
+/** Most host pairs kept in one snapshot's match cache. */
+private const val MATCH_CACHE_LIMIT = 4096
 
 /**
  * The ad list's element rules, with the generic chunks built once. Hiding

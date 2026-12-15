@@ -1,19 +1,20 @@
 # Releases
 
-Store releases are maintainer-only: nothing here bumps a version, a build
-number, or uploads anything on its own. This file records **what is currently
-shipped and how to check it**, so any agent can answer "what does TestFlight
-have?" without guessing.
+Store releases happen only when the maintainer says "go" for that release.
+This file records **what is currently shipped, how to check it, and how a
+release is shipped**, so any agent can answer "what does TestFlight have?"
+without guessing.
 
 ## Current state
 
-| Platform | Channel    | Version | Last build |
-| -------- | ---------- | ------- | ---------- |
-| iOS      | App Store  | 1.5     | released   |
-| iOS      | TestFlight | 1.6     | 11         |
+| Platform | Channel     | Version | Last build |
+| -------- | ----------- | ------- | ---------- |
+| iOS      | App Store   | 2.0     | 4 (in review) |
+| iOS      | TestFlight  | 2.0     | 4          |
+| Android  | Google Play | 2.0     | 16 (in review) |
 
 Keep this table current when a build ships. iOS is the only platform using
-TestFlight; Android releases go through Google Play, shipped by the maintainer.
+TestFlight; Android goes straight to Google Play production.
 
 ## Where the version lives
 
@@ -27,6 +28,64 @@ passes both values to `xcodebuild` as overrides, so a stale committed build
 number cannot collide. A stale marketing version, though, silently proposes the
 wrong release: if a dry run offers a version other than the one in the table
 above, fix the repo instead of passing an override.
+
+## Shipping a store release
+
+The rules, set by the maintainer: a release uploads **only the build and the
+What's New text**, nothing else (no name, description, keywords, URLs,
+screenshots or review details). It is submitted for review at once and goes to
+**100 % of users right after approval**: no phased release, no staged rollout,
+no testing-track detour. Store-listing changes stay manual, in the consoles.
+
+The scripts live outside the repo, next to the credentials, like
+`testflight.sh`:
+
+| Script | Credentials |
+| ------ | ----------- |
+| `~/.appstoreconnect/appstore_release.py` | `~/.appstoreconnect/` (API key, role App Manager) |
+| `~/.play-publisher/play_release.py` | `~/.play-publisher/service-account.json` (Play release rights only, no store presence) |
+
+Both take a snapshot of the store metadata before and after their writes and
+stop before submitting if anything besides the build, What's New and the
+release settings changed. Every write is appended to `release-log.txt` next to
+each script. Run every step with `--dry-run` first.
+
+Steps, from the main checkout (it has `ios/Config/Team.local.xcconfig` and
+`android/keystore.properties`), on a clean, tagged `main`:
+
+1. Write the notes: App Store What's New (at most 4000 characters) and Play
+   release notes (at most 500), English only.
+2. iOS: upload the build, then attach, set What's New and submit:
+
+   ```sh
+   cd ios && ~/.appstoreconnect/testflight.sh          # prints the build number
+   ~/.appstoreconnect/appstore_release.py submit de.kjell.zencompanion <version> \
+       --build <number> --whats-new <notes-file> --dry-run
+   ~/.appstoreconnect/appstore_release.py submit de.kjell.zencompanion <version> \
+       --build <number> --whats-new <notes-file>
+   ```
+
+3. Android: build the signed bundle and release it to production:
+
+   ```sh
+   cd android && ./gradlew bundleRelease
+   ~/.play-publisher/play_release.py release --aab app/build/outputs/bundle/release/app-release.aab \
+       --notes <notes-file> --name <version> --dry-run
+   ~/.play-publisher/play_release.py release --aab app/build/outputs/bundle/release/app-release.aab \
+       --notes <notes-file> --name <version>
+   ```
+
+4. GitHub: create the release with its notes, then attach the APK:
+
+   ```sh
+   gh release create v<version> --title <version> --notes-file <github-notes>
+   android/scripts/upload-release-apk.sh v<version>
+   ```
+
+5. Update the table above.
+
+Check without changing anything: `appstore_release.py status de.kjell.zencompanion <version>`
+and `play_release.py status`.
 
 ## Shipping an iOS build to TestFlight
 
@@ -47,29 +106,25 @@ state on a device).
 ## Demo access for App Review and Play
 
 Reviewers cannot sign in with a Mozilla account that holds Zen data, so the app
-has a hidden sample-data mode. iOS and Android work the same way:
+has a hidden sample-data mode. Checked on a fresh install on both platforms
+before 2.0:
 
-1. Open the app while signed out. Below the grey placeholder tiles and rows
-   there is a line of bold text, **"Your Zen spaces appear here"**, with the
-   "Sign in with Mozilla" button under it.
-2. Tap exactly on the words "Your Zen spaces appear here" five times in a row,
-   with less than two seconds between taps. Taps anywhere else (the button, the
-   placeholders, empty space around the text) do not count.
-3. The phone vibrates briefly and the home fills with sample spaces under the
+1. Go through the welcome screens; on "Do you use Zen on your computer?" tap
+   "I don't use Zen".
+2. Open the spaces panel. iOS: open the tab overview, then tap the laptop
+   icon at the bottom right. Android: the panel
+   opens by itself after "Start browsing"; otherwise tap the handle on the
+   right edge of the tab overview ("Show spaces").
+3. Tap the bold text **"Your Zen spaces appear here"** five times within two
+   seconds. Taps anywhere else do not count. Sample spaces appear under the
    banner "Sample data — not connected to a Mozilla account".
-4. To leave, open Settings and tap "Exit sample data".
+4. To leave: gear icon → Settings → Zen Sync → the red icon right of "Sample
+   data" (no text label) → "Exit sample data".
 
 Before each store submission, check that the review notes in App Store Connect
 (App Review Information → Notes) and the Play Console app-access instructions
-still say this. Notes written before the signed-out home was redesigned may
-point at the old sign-in card and its app mark, which no longer exist. Text to
-paste:
-
-> Z-Sync shows the Zen browser data of a Mozilla account. For review without
-> an account, there is a sample-data mode: on the first screen, tap the bold
-> text "Your Zen spaces appear here" (above the "Sign in with Mozilla" button)
-> five times quickly. Sample spaces then appear. To leave it, open Settings
-> and tap "Exit sample data".
+still match these steps. The App Store notes also explain sign-in under
+Guideline 4.8 and the trademark disclaimer; keep those parts.
 
 ## Checking what is actually live
 
@@ -78,7 +133,7 @@ paste:
 ~/.appstoreconnect/asc.py testers fa681e68-7a0f-4743-a085-7de203781a66   # group Internal
 ```
 
-`6804470330` is the App Store Connect app id of Z-Sync
+`6804470330` is the App Store Connect app id of Tara Browser
 (`de.kjell.zencompanion`). Use `asc.py apps` when it is unknown.
 
 ## Default browser on iOS
@@ -90,11 +145,13 @@ URL types has no effect and the app is not offered as a browser. The code for
 receiving a link is already in place, so the remaining work is configuration
 and review.
 
-Z-Sync's own link form works today, without the entitlement:
-`zsync://open?url=<percent-encoded address>`, e.g.
-`zsync://open?url=https%3A%2F%2Fexample.com%2Fpage`. In Shortcuts, use an
-"Open URLs" action whose URL is `zsync://open?url=` followed by the
-URL-encoded address. Nothing else is accepted: another host or path, a missing
+Tara Browser's own link form works today, without the entitlement:
+`tara://open?url=<percent-encoded address>`, e.g.
+`tara://open?url=https%3A%2F%2Fexample.com%2Fpage`. In Shortcuts, use an
+"Open URLs" action whose URL is `tara://open?url=` followed by the
+URL-encoded address. The older `zsync://open?url=` form shipped in v1.6 and
+must keep working for existing Shortcuts; both schemes are listed in
+`ownLinkSchemes` (iOS) and `OWN_LINK_SCHEMES` (Android). Nothing else is accepted: another host or path, a missing
 or extra parameter, and any target that is not `http`/`https` with a host are
 ignored silently.
 
@@ -127,62 +184,16 @@ Remaining maintainer steps, in order:
 5. Add a Settings row that opens the app's page in the Settings app, where the
    reader can pick the default browser (`UIApplication.openSettingsURLString`).
 
-Until steps 1 and 2 are done, Z-Sync is not a selectable browser on iOS; only its
-own `zsync://open?url=` links reach it.
+Until steps 1 and 2 are done, Tara Browser is not a selectable browser on iOS; only its
+own `tara://open?url=` (and `zsync://open?url=`) links reach it.
 
 ## Password manager and passkeys in the browser
 
 Site-matched password suggestions and passkeys in the mini-browser wait on two
-outside approvals. All code that can exist without them is already merged
-(#98, #101). **When one arrives, do only the steps under it — nothing needs to
-be built, researched or re-implemented.** Reply on issue #96 once a platform
-works.
-
-| Platform | Approval | Status |
-|---|---|---|
-| iOS | Apple `com.apple.developer.web-browser` (default-browser entitlement) | Requested around 2026-11-17, pending |
-| Android | Google Password Manager privileged-browser access | Requested 2026-11-21, pending (Google usually answers within 10 business days) |
-
-### iOS — when Apple grants the entitlement
-
-1. Do step 2 of "Default browser on iOS" above: add
-   `com.apple.developer.web-browser` = `true` to
-   `ios/ZenCompanion/ZenCompanion.entitlements` **and** to the
-   `entitlements.properties` block in `ios/project.yml`, re-issue the
-   provisioning profile, build and install on the iPhone.
-2. Check in the mini-browser: a login field shows the saved login for that site
-   in the QuickType bar, and a passkey sign-in (e.g. Google account,
-   webauthn.io) works.
-3. If passkeys still fail, also ask Apple for
-   `com.apple.developer.web-browser.public-key-credential` (some browser
-   developers report needing it on top).
-
-No Swift change is needed: WebKit turns both on by itself once the entitlement
-is signed in. Without it, the keyboard only shows a bare "Passwords" key and
-WebAuthn in a WKWebView is refused. Do not add the entitlement before it is
-granted: automatic signing fails and the app no longer builds for a device.
-
-### Android — when Google approves the app
-
-1. In `android/app/src/main/java/de/kjell/zencompanion/ui/screens/MiniBrowserWebView.kt`
-   set `BrowserPasskeysEnabled` to `true`. That is the whole change: the
-   browser-mode WebAuthn call (`WEB_AUTHENTICATION_SUPPORT_FOR_BROWSER`) and the
-   `CREDENTIAL_MANAGER_SET_ORIGIN` permission in the manifest are already in place.
-2. Check on Android 14+ with a current WebView: webauthn.io → Register, then
-   Authenticate, using Google Password Manager.
-3. Update the status table above.
-
-It stays off until then on purpose: with it on but no approval, sites offer
-passkeys and every attempt fails, which reads as "broken, try again".
-Password suggestions are not affected; they already work through Android's
-autofill.
-
-The request goes through Google's form linked from
-<https://developer.android.com/identity/sign-in/privileged-apps>. It needs the
-package name `de.kjell.zencompanion` and the SHA-256 of the **Play App Signing**
-certificate (Play Console → App integrity → App signing), not the local upload
-key. Bitwarden, 1Password and other managers keep their own lists of trusted
-browsers; some (Bitwarden) let the user trust an unknown browser on first use.
+outside approvals: Apple's default-browser entitlement and Google Password
+Manager privileged-browser access. Status, dates and the exact steps for the
+day one arrives: [pending-approvals.md](pending-approvals.md). Nothing needs to
+be built, researched or re-implemented before then.
 
 ## Related
 

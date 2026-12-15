@@ -1,6 +1,7 @@
 package de.kjell.zencompanion.ui.sheets
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -26,6 +28,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Public
@@ -55,9 +58,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import de.kjell.zencompanion.R
+import de.kjell.zencompanion.ui.components.appShortName
 import de.kjell.zencompanion.data.BookmarksSource
 import de.kjell.zencompanion.data.KeptPageLifetime
 import de.kjell.zencompanion.data.EssentialsColumns
@@ -132,6 +138,7 @@ fun SettingsSheet(
     onSetEssentialsColumns: (EssentialsColumns) -> Unit,
     onSetSaveKind: (SaveKind) -> Unit,
     onSetBookmarkSourceEnabled: (BookmarksSource, Boolean) -> Unit,
+    onSetBookmarksZenToolbarOnly: (Boolean) -> Unit,
     onSetLaunchDestination: (LaunchDestination) -> Unit,
     onSetSpacesFullScreen: (Boolean) -> Unit,
     onSetPeekSpaceTabs: (Boolean) -> Unit,
@@ -144,7 +151,6 @@ fun SettingsSheet(
     onSetRequestDesktopSite: (Boolean) -> Unit,
     onSetLinkPreviews: (Boolean) -> Unit,
     onSignOut: () -> Unit,
-    onOpenWhatsNew: () -> Unit,
     onOpenOnboarding: () -> Unit,
     onDone: () -> Unit,
 ) {
@@ -154,6 +160,9 @@ fun SettingsSheet(
     var page by rememberSaveable(stateSaver = SettingsPageSaver) {
         mutableStateOf(SettingsPage.MAIN)
     }
+    // Kept here, not inside each page: a page leaves the composition when
+    // another opens, and Back must find it where it was left.
+    val scrollStates = SettingsPage.entries.associateWith { rememberScrollState() }
 
     if (showSignOutDialog) {
         AlertDialog(
@@ -219,6 +228,7 @@ fun SettingsSheet(
             SettingsPage.MAIN -> Unit
             SettingsPage.SEARCH -> {
                 SettingsSubpage(
+                    scrollState = scrollStates.getValue(page),
                     title = stringResource(R.string.settings_search_engine),
                     onBack = { page = page.parent },
                     onDone = onDone,
@@ -234,6 +244,7 @@ fun SettingsSheet(
             }
             SettingsPage.ESSENTIALS, SettingsPage.ZEN_ESSENTIALS -> {
                 SettingsSubpage(
+                    scrollState = scrollStates.getValue(page),
                     title = stringResource(R.string.essentials_title),
                     onBack = { page = page.parent },
                     onDone = onDone,
@@ -244,6 +255,7 @@ fun SettingsSheet(
             }
             SettingsPage.BOOKMARKS -> {
                 SettingsSubpage(
+                    scrollState = scrollStates.getValue(page),
                     title = stringResource(R.string.settings_bookmarks),
                     onBack = { page = page.parent },
                     onDone = onDone,
@@ -252,12 +264,14 @@ fun SettingsSheet(
                         preferences = preferences,
                         signedIn = signedIn || isDemo,
                         onSetEnabled = onSetBookmarkSourceEnabled,
+                        onSetZenToolbarOnly = onSetBookmarksZenToolbarOnly,
                     )
                 }
                 return@ZenSheet
             }
             SettingsPage.TABS -> {
                 SettingsSubpage(
+                    scrollState = scrollStates.getValue(page),
                     title = stringResource(R.string.settings_tabs),
                     onBack = { page = page.parent },
                     onDone = onDone,
@@ -272,6 +286,7 @@ fun SettingsSheet(
             }
             SettingsPage.GLOBAL -> {
                 SettingsSubpage(
+                    scrollState = scrollStates.getValue(page),
                     title = stringResource(R.string.settings_global_site_settings),
                     onBack = { page = page.parent },
                     onDone = onDone,
@@ -290,6 +305,7 @@ fun SettingsSheet(
             }
             SettingsPage.PRIVACY -> {
                 SettingsSubpage(
+                    scrollState = scrollStates.getValue(page),
                     title = stringResource(R.string.settings_privacy_blocking),
                     onBack = { page = page.parent },
                     onDone = onDone,
@@ -309,6 +325,7 @@ fun SettingsSheet(
             }
             SettingsPage.ZEN_SYNC -> {
                 SettingsSubpage(
+                    scrollState = scrollStates.getValue(page),
                     title = stringResource(R.string.settings_zen_sync),
                     onBack = { page = page.parent },
                     onDone = onDone,
@@ -334,6 +351,7 @@ fun SettingsSheet(
             }
             SettingsPage.LICENSES -> {
                 SettingsSubpage(
+                    scrollState = scrollStates.getValue(page),
                     title = stringResource(R.string.settings_licenses),
                     onBack = { page = page.parent },
                     onDone = onDone,
@@ -353,7 +371,7 @@ fun SettingsSheet(
         Column(
             Modifier
                 .weight(1f)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollStates.getValue(SettingsPage.MAIN))
                 .padding(horizontal = 16.dp)
                 .padding(
                     top = SheetContentTopSpacing,
@@ -399,7 +417,6 @@ fun SettingsSheet(
             SettingsFeedbackSection()
 
             SettingsAboutSection(
-                onOpenWhatsNew = onOpenWhatsNew,
                 onOpenOnboarding = onOpenOnboarding,
                 onOpenLicenses = { page = SettingsPage.LICENSES },
             )
@@ -511,9 +528,9 @@ private fun SettingsAccountCard(
 }
 
 /**
- * The first group on the root: make Z-Sync the system's browser (see
+ * The first group on the root: make Tara Browser the system's browser (see
  * [rememberDefaultBrowserRequest] for how a tap works across Android versions
- * and makers). Once Z-Sync is the default the group is gone, as if the
+ * and makers). Once Tara Browser is the default the group is gone, as if the
  * setting did not exist; it comes back if another browser takes the role.
  */
 @Composable
@@ -601,12 +618,35 @@ private fun SettingsZenSyncBody(
             onSignIn = onSignIn,
             onSignOut = onSignOut,
         )
-        Text(
-            text = stringResource(R.string.home_disclaimer),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp),
-        )
+        // The not-affiliated note as a segment of its own under the account,
+        // so it reads as part of the page rather than as fine print.
+        ZenListGroup(modifier = Modifier.padding(top = 2.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .semantics(mergeDescendants = true) {}
+                    .padding(horizontal = 16.dp, vertical = 16.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Info,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(24.dp),
+                )
+                // One line on purpose: a touch smaller and heavier than body
+                // text, and it shrinks a little rather than wrap.
+                Text(
+                    text = stringResource(R.string.affiliation_disclaimer, appShortName()),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    autoSize = TextAutoSize.StepBased(minFontSize = 11.sp, maxFontSize = 13.sp),
+                )
+            }
+        }
     }
 
     if (AccountOnlySettings.showsSaveKind(signedIn) &&
@@ -853,6 +893,7 @@ private fun SettingsSubpage(
     title: String,
     onBack: () -> Unit,
     onDone: () -> Unit,
+    scrollState: ScrollState,
     content: @Composable () -> Unit,
 ) {
     Column(Modifier.settingsSheetPage()) {
@@ -860,7 +901,7 @@ private fun SettingsSubpage(
         Column(
             Modifier
                 .weight(1f)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(horizontal = 16.dp)
                 .padding(
                     top = SheetContentTopSpacing,

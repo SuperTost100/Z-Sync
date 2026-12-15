@@ -22,7 +22,6 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import de.kjell.zencompanion.data.BrowserHistory
 import de.kjell.zencompanion.data.BrowserSettings
-import de.kjell.zencompanion.data.ContentBlocking
 import de.kjell.zencompanion.data.InMemorySiteTranslationRules
 import de.kjell.zencompanion.data.KeptPageLifetime
 import de.kjell.zencompanion.data.OpenPage
@@ -98,7 +97,7 @@ class PageSession(
     val id: String,
     val viewModel: MiniBrowserViewModel,
     /** The address a page without history loads when it first gets a WebView. */
-    var startUrl: String,
+    val startUrl: String,
     translationFactory: PageTranslationFactory,
     /** The pages' scope: a translation outlives a rotation, like the page. */
     translationScope: CoroutineScope,
@@ -203,11 +202,6 @@ class PageSession(
      * returns to the page the reader left), not in place of it.
      */
     var wakeLoad: String? = null
-    /**
-     * The page's first address, held until the content-blocking question is
-     * answered, so the page never loads before the reader's choice is known.
-     */
-    var deferredStartUrl: String? = null
     /** A new page goes straight into the address field, once. */
     var opensWithSearch = false
     /**
@@ -220,6 +214,13 @@ class PageSession(
     var privateProfile by mutableStateOf<String?>(null)
         private set
     val isPrivate: Boolean get() = privateProfile != null
+    /**
+     * Whose lock this page goes by: its own, even when a popup shares its
+     * opener's profile. A preview goes by the page it came from.
+     */
+    var lockOwner: String = id
+    /** What the private tab lock opens for this page; null when not private. */
+    val privateLockId: String? get() = if (isPrivate) lockOwner else null
     /** A private page's answers: its own, in memory only. */
     private var privateAnswers: SitePermissionStore? = null
     /** The same for the page's translation rules. */
@@ -381,14 +382,6 @@ class BrowserPages(
         private set
 
     /**
-     * A page was opened before the content-blocking question was answered.
-     * The question belongs in front of it, and its first address waits for the
-     * answer (see [open] and [blockingAnswerGiven]).
-     */
-    var waitsForBlockingAnswer by mutableStateOf(false)
-        private set
-
-    /**
      * A tab from a space, floating over the spaces as a preview instead of
      * opening. It is not an open page: it never enters [store], never appears
      * in the tab switcher and is never saved, so it either goes or becomes a
@@ -422,6 +415,7 @@ class BrowserPages(
     var onPageLeft: ((String) -> Unit)? = null
 
     init {
+        PrivateTabLock.onLock = ::silenceLockedPrivatePages
         // Read once, here, so a page made during the first composition (the
         // overview's cards) already carries the stored choices; the settings
         // effect only has to follow them from then on.
@@ -548,28 +542,26 @@ class BrowserPages(
         if (activates) leaveScreen(store.activeId.value)
         // A page opened from a private one is private too, with data of its
         // own. A popup shares its opener's: its sign-in is for that page.
-        val privateProfile = profile ?: openerId?.let(store::page)?.privateProfile?.let {
+        val openerProfile = openerId?.let(store::page)?.privateProfile
+        val privateProfile = profile ?: openerProfile?.let {
             if (popup != null) it else PrivateBrowsing.newProfile()
         }
-        // The first page waits for the blocking answer before it loads, however
-        // it was opened: from the browser's own "+", a history entry, a sent
-        // tab. Its card can still come in, so the question stands over it.
-        val waitsForAnswer = !ContentBlocking.asked.value
         val page = store.open(
-            if (waitsForAnswer) "" else url.orEmpty(),
+            url.orEmpty(),
             title.orEmpty(),
             openedFromSpace,
             openerId,
             privateProfile,
             activates,
         )
+        // A page opened from an open private one, or a preview kept as a page:
+        // what was on screen stays open.
+        if (privateProfile != null) {
+            PrivateTabLock.didOpenPrivately(page.id, opener = openerProfile?.let { openerId })
+        }
         val session = makeSession(page)
         session.pendingPopup = popup
         session.opensWithSearch = url.isNullOrEmpty() && popup == null
-        if (waitsForAnswer) {
-            waitsForBlockingAnswer = true
-            if (!url.isNullOrEmpty()) session.deferredStartUrl = url
-        }
         sessions[page.id] = session
         // The app was offered on the page that opened this one, where the
         // reader could no longer see it: offer it here instead.
@@ -581,28 +573,6 @@ class BrowserPages(
         bringLive(session)
         syncActive()
         return session
-    }
-
-    /**
-     * The blocking question is answered. The first address of every page that
-     * waited for it loads now, with the reader's choice already in place.
-     */
-    fun blockingAnswerGiven() {
-        if (!waitsForBlockingAnswer) return
-        waitsForBlockingAnswer = false
-        sessions.values.toList().forEach { session ->
-            val url = session.deferredStartUrl ?: return@forEach
-            session.deferredStartUrl = null
-            val view = session.webView
-            if (view != null) {
-                AppLoadClock.mark(view)
-                view.loadUrl(url)
-            } else {
-                // Its WebView is not built yet; it reads [PageSession.startUrl]
-                // when it is.
-                session.startUrl = url
-            }
-        }
     }
 
     /**
@@ -631,7 +601,10 @@ class BrowserPages(
         session.opensWithSearch = false
         // A link from a private page is previewed privately, in that page's
         // own profile, so it sees the same sign-ins and leaves nothing behind.
-        (origin as? PeekOrigin.Link)?.let { session.makePrivate(it.session.privateProfile) }
+        (origin as? PeekOrigin.Link)?.let {
+            session.makePrivate(it.session.privateProfile)
+            session.lockOwner = it.session.id
+        }
         peek = session
         peekOrigin = origin
         peekAnchor = anchor
@@ -657,6 +630,18 @@ class BrowserPages(
      * The private profiles still needed: the pages' own and the preview's, so
      * a preview outliving the page it came from keeps that page's sign-ins.
      */
+    /**
+     * The private tabs locked: whatever plays in them stops now. The page's
+     * own report then ends the playback notification, and a locked page
+     * that starts again is paused at once (see `MediaBridge`).
+     */
+    private fun silenceLockedPrivatePages() {
+        val lock = PrivateTabLock.state.value
+        live.filter { lock.isLocked(it.privateLockId) }.forEach { session ->
+            runCatching { session.webView?.evaluateJavascript(PAUSE_ALL_SCRIPT, null) }
+        }
+    }
+
     private fun profilesInUse(): Set<String> =
         store.privateProfiles() + listOfNotNull(peek?.privateProfile)
 
@@ -872,7 +857,9 @@ class BrowserPages(
     fun setPrivate(session: PageSession, isPrivate: Boolean) {
         if (session.isPrivate == isPrivate || !PrivateBrowsing.isSupported) return
         val profile = if (isPrivate) PrivateBrowsing.newProfile() else null
+        // Made private by the one holding the phone: it opens without a prompt.
         session.makePrivate(profile)
+        session.privateLockId?.let(PrivateTabLock::didOpenPrivately)
         store.setPrivate(session.id, profile)
         session.webViewGeneration++
         if (!isPrivate) PrivateBrowsing.releaseAllExcept(profilesInUse())

@@ -19,14 +19,19 @@ final class BrowserModelTests: XCTestCase {
     private func makeModel(
         _ repository: FakeSpacesRepository,
         preferences: FakePreferences = FakePreferences(),
-        haptics: HapticsPlaying = AppServices.haptics
+        haptics: HapticsPlaying = AppServices.haptics,
+        onboardingShownThisLaunch: Bool = false,
+        launchGate: LaunchDestinationGate = LaunchDestinationGate(),
+        isDemo: Bool = false
     ) -> BrowserModel {
         BrowserModel(
-            account: account(),
+            account: account(isDemo: isDemo),
             repository: repository,
             preferences: preferences,
             favicons: FakeFaviconPrefetcher(),
-            haptics: haptics
+            haptics: haptics,
+            onboardingShownThisLaunch: onboardingShownThisLaunch,
+            launchGate: launchGate
         )
     }
 
@@ -344,7 +349,8 @@ final class BrowserModelTests: XCTestCase {
             account: nil,
             repository: repo,
             preferences: FakePreferences(),
-            favicons: favicons
+            favicons: favicons,
+            launchGate: LaunchDestinationGate()
         )
 
         await model.initialLoad()
@@ -365,7 +371,8 @@ final class BrowserModelTests: XCTestCase {
             account: account(),
             repository: repo,
             preferences: FakePreferences(),
-            favicons: FakeFaviconPrefetcher()
+            favicons: FakeFaviconPrefetcher(),
+            launchGate: LaunchDestinationGate()
         )
         await model.initialLoad()
         XCTAssertEqual(model.snapshot.spaces.map(\.id), ["a"])
@@ -415,7 +422,8 @@ final class BrowserModelTests: XCTestCase {
             account: account(isDemo: true),
             repository: FakeSpacesRepository(),
             preferences: FakePreferences(),
-            favicons: FakeFaviconPrefetcher()
+            favicons: FakeFaviconPrefetcher(),
+            launchGate: LaunchDestinationGate()
         )
         model.snapshot = snapshotWithPinnedTab()
 
@@ -433,6 +441,23 @@ final class BrowserModelTests: XCTestCase {
         XCTAssertFalse(model.reviewPromptPending)
         XCTAssertFalse(prefs.bool(PreferenceKeys.didRequestReview, scope: .standard))
     }
+
+    func testConsiderReviewPromptWaitsForTheLaunchAfterTheOnboarding() {
+        let prefs = FakePreferences()
+        let model = makeModel(FakeSpacesRepository(), preferences: prefs, onboardingShownThisLaunch: true)
+        model.snapshot = snapshotWithPinnedTab()
+
+        model.considerReviewPrompt()
+        XCTAssertFalse(prefs.bool(PreferenceKeys.didArmReviewPrompt, scope: .standard))
+        XCTAssertFalse(model.reviewPromptPending)
+
+        // The next launch arms it as usual.
+        let nextLaunch = makeModel(FakeSpacesRepository(), preferences: prefs)
+        nextLaunch.snapshot = snapshotWithPinnedTab()
+        nextLaunch.considerReviewPrompt()
+        XCTAssertTrue(prefs.bool(PreferenceKeys.didArmReviewPrompt, scope: .standard))
+    }
+
     // MARK: - Toolbar placement
 
     // MARK: - Launch destination
@@ -512,7 +537,8 @@ final class BrowserModelTests: XCTestCase {
             account: nil,
             repository: FakeSpacesRepository(),
             preferences: launchPreferences(.spaces),
-            favicons: FakeFaviconPrefetcher()
+            favicons: FakeFaviconPrefetcher(),
+            launchGate: LaunchDestinationGate()
         )
 
         await model.initialLoad()
@@ -525,12 +551,96 @@ final class BrowserModelTests: XCTestCase {
             account: nil,
             repository: FakeSpacesRepository(),
             preferences: launchPreferences(.search),
-            favicons: FakeFaviconPrefetcher()
+            favicons: FakeFaviconPrefetcher(),
+            launchGate: LaunchDestinationGate()
         )
 
         await model.initialLoad()
 
         XCTAssertEqual(model.launchPending, .search, "a search needs no account")
+    }
+
+    func testANewSessionInTheSameLaunchOpensNoSearchAgain() async {
+        // Entering the sample data builds a new home screen and a new model.
+        // The launch's search was the first model's; opening it again in the
+        // middle of that rebuild left the screen white.
+        let gate = LaunchDestinationGate()
+        let prefs = launchPreferences(.search)
+        let signedOut = BrowserModel(
+            account: nil,
+            repository: FakeSpacesRepository(),
+            preferences: prefs,
+            favicons: FakeFaviconPrefetcher(),
+            launchGate: gate
+        )
+        await signedOut.initialLoad()
+        XCTAssertEqual(signedOut.launchPending, .search)
+
+        let repo = FakeSpacesRepository()
+        repo.cached = snapshot(["a"])
+        repo.refreshResult = .success(snapshot(["a"]))
+        let demo = makeModel(repo, preferences: prefs, launchGate: gate, isDemo: true)
+        await demo.initialLoad()
+        XCTAssertNil(demo.launchPending, "the sample data must not open a search")
+
+        let signedOutAgain = BrowserModel(
+            account: nil,
+            repository: FakeSpacesRepository(),
+            preferences: prefs,
+            favicons: FakeFaviconPrefetcher(),
+            launchGate: gate
+        )
+        await signedOutAgain.initialLoad()
+        XCTAssertNil(signedOutAgain.launchPending, "leaving it must not open one either")
+    }
+
+    func testASessionArrivingLaterInTheLaunchStillOpensTheSpaces() async {
+        // Signed out there are no spaces to open; a session that arrives in
+        // the same launch (a keychain read that failed for a moment) does.
+        let gate = LaunchDestinationGate()
+        let prefs = launchPreferences(.spaces)
+        let signedOut = BrowserModel(
+            account: nil,
+            repository: FakeSpacesRepository(),
+            preferences: prefs,
+            favicons: FakeFaviconPrefetcher(),
+            launchGate: gate
+        )
+        await signedOut.initialLoad()
+        XCTAssertNil(signedOut.launchPending)
+
+        let repo = FakeSpacesRepository()
+        repo.cached = snapshot(["a"])
+        repo.refreshResult = .success(snapshot(["a"]))
+        let signedIn = makeModel(repo, preferences: prefs, launchGate: gate)
+        await signedIn.initialLoad()
+        XCTAssertEqual(signedIn.launchPending, .spaces)
+    }
+
+    func testTheFirstOnboardingsChoiceOpensEvenWhenTheStartHadNone() async {
+        let repo = FakeSpacesRepository()
+        repo.cached = snapshot(["a"])
+        repo.refreshResult = .success(snapshot(["a"]))
+        let prefs = FakePreferences()
+        let model = makeModel(repo, preferences: prefs)
+        await model.initialLoad()
+        XCTAssertNil(model.launchPending)
+
+        prefs.setString(LaunchDestination.search.rawValue, PreferenceKeys.launchDestination, scope: .standard)
+        model.reconsiderLaunchDestination()
+
+        XCTAssertEqual(model.launchPending, .search)
+    }
+
+    func testALaunchThatOpenedALinkOpensNothingElse() async {
+        let repo = FakeSpacesRepository()
+        repo.refreshResult = .success(snapshot(["a"]))
+        let model = makeModel(repo, preferences: launchPreferences(.search))
+
+        model.skipLaunchDestination()
+        await model.initialLoad()
+
+        XCTAssertNil(model.launchPending)
     }
 
     func testTheLaunchChoiceIsSpentForTheProcess() async {

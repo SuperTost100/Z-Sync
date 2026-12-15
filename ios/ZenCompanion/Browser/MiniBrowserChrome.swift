@@ -347,9 +347,10 @@ struct MiniBrowserChrome<NavBar: View>: View {
 
     /// The essentials take the place of the suggestions while nothing has been
     /// typed: the field is empty, or still holds the page's own address. The
-    /// first keystroke hands the space to the suggestions.
+    /// first keystroke hands the space to the suggestions. A private page
+    /// shows none: they belong to the normal profile.
     private var showsEssentials: Bool {
-        addressEditing && !essentials.isEmpty && addressUntyped
+        addressEditing && !essentials.isEmpty && !model.isPrivate && addressUntyped
     }
 
     private var addressUntyped: Bool {
@@ -480,6 +481,11 @@ struct MiniBrowserChrome<NavBar: View>: View {
         }
         .sheet(item: $bookmarkDraft) { draft in
             BrowserBookmarkSheet(draft: draft, model: model, scheme: scheme)
+        }
+        // A private page that locks takes its bookmark sheet along: its
+        // title and address stay under the cover.
+        .onReceive(NotificationCenter.default.publisher(for: PrivateTabLock.didLock)) { _ in
+            if PrivateTabLock.shared.isLocked(page: model.privateLockID) { bookmarkDraft = nil }
         }
         .animation(motion, value: overviewShown)
         .animation(motion, value: model.menuExpanded)
@@ -674,28 +680,7 @@ struct MiniBrowserChrome<NavBar: View>: View {
                 onPickSuggestion(row.text)
             }
         } label: {
-            HStack(spacing: 10) {
-                Group {
-                    if let visit = row.visit {
-                        Favicon(urlString: visit.url, size: 18)
-                    } else {
-                        Image(systemName: row.symbol ?? "magnifyingglass")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(ink.opacity(0.45))
-                    }
-                }
-                .frame(width: 22, height: 22)
-                suggestionText(row.text)
-                    .zenFont(16, design: .rounded)
-                    .foregroundStyle(ink)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                // The arrow's slot.
-                Color.clear.frame(width: 44)
-            }
-            .padding(.leading, 14)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+            AddressSuggestionRowLabel(row: row, typed: model.addressText, ink: ink)
         }
         .buttonStyle(SuggestionPressStyle())
         // On top of the row, so its own tap wins.
@@ -713,28 +698,8 @@ struct MiniBrowserChrome<NavBar: View>: View {
             .accessibilityLabel(Text("browser.complete_suggestion"))
         }
         .overlay(alignment: .bottom) {
-            if !last {
-                Rectangle()
-                    .fill(Color.primary.opacity(0.08))
-                    .frame(height: 0.5)
-                    .padding(.leading, 46)
-                    .padding(.trailing, 14)
-            }
+            if !last { AddressSuggestionDivider() }
         }
-    }
-
-    /// What is already typed stays regular; the rest of the suggestion is
-    /// bold, so the new part is what the eye lands on.
-    private func suggestionText(_ text: String) -> Text {
-        let typed = model.addressText.trimmingCharacters(in: .whitespaces)
-        guard !typed.isEmpty,
-              let range = text.range(of: typed, options: [.caseInsensitive, .anchored]),
-              range.upperBound < text.endIndex
-        else {
-            return Text(verbatim: text).fontWeight(.medium)
-        }
-        return Text(verbatim: String(text[..<range.upperBound])).fontWeight(.regular)
-            + Text(verbatim: String(text[range.upperBound...])).fontWeight(.bold)
     }
 
     /// The open pages, or the archive once the overview is up. One piece of
@@ -1357,7 +1322,11 @@ struct MiniBrowserChrome<NavBar: View>: View {
     private func beginBookmark() {
         Task { @MainActor in
             guard let draft = await model.prepareBookmarkDraft() else { return }
-            closeMenu { bookmarkDraft = draft }
+            closeMenu {
+                // Locked while the draft was made: it is not shown.
+                guard !PrivateTabLock.shared.isLocked(page: model.privateLockID) else { return }
+                bookmarkDraft = draft
+            }
         }
     }
 
@@ -2497,7 +2466,9 @@ struct MiniBrowserTopBar: View {
     /// when the swipe ends, the real bar takes over without a visible change.
     private func peekBar(_ page: OpenPage) -> some View {
         let peek = page.model
-        let url = page.url
+        // A locked private page keeps its address to itself as it slides in.
+        let locked = PrivateTabLock.shared.isLocked(page: peek.privateLockID)
+        let url = locked ? nil : page.url
         let back = peek.canGoBack || page.openerID != nil
         return HStack(spacing: Self.glyphSpacing) {
             if back {
@@ -2513,7 +2484,8 @@ struct MiniBrowserTopBar: View {
         .frame(width: barWidth, height: barHeight)
         .overlay(alignment: .leading) {
             AddressLabel(
-                text: url.map(Self.domain(of:)) ?? String(localized: "browser.search_placeholder"),
+                text: locked ? String(localized: "kept.private_tab")
+                    : url.map(Self.domain(of:)) ?? String(localized: "browser.search_placeholder"),
                 symbol: Self.symbol(for: url, notSecure: peek.loadedUnderCertificateException),
                 barWidth: barWidth,
                 leadingInset: Self.leadingInset(back: back, forward: peek.canGoForward),
