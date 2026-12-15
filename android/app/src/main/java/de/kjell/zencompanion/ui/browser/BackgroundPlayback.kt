@@ -296,6 +296,9 @@ internal object BackgroundPlayback {
     private var notifiedTitle = ""
     private var notifiedPrivate = false
 
+    /** Whether any page plays now. Main thread. */
+    val anyPlaying: Boolean get() = frames.anyPlaying()
+
     private val stop = Runnable {
         // Another frame may have started in the meantime: only go when all of
         // them, in every live WebView, are quiet.
@@ -523,6 +526,9 @@ internal object PictureInPicture {
 
     /** A fullscreen page with a playing video: leaving the app may enter PiP. */
     val fullscreenVideoActive: Boolean get() = fullscreen && videoPlaying
+
+    /** A page shows something full screen, a video playing or not. */
+    val inFullscreen: Boolean get() = fullscreen
 
     fun fullscreenChanged(active: Boolean) {
         fullscreen = active

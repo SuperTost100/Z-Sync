@@ -35,6 +35,72 @@ enum class LaunchDestination(val key: String) {
 }
 
 /**
+ * "New search after": once the app was away this long, coming back opens a
+ * new page with its search, as the dock's plus does, instead of what was on
+ * screen or what "Open app to" says. [NEVER] by default, which changes nothing.
+ */
+enum class NewSearchAfter(val key: String, private val thresholdMillis: Long?) {
+    NEVER("never", null),
+    FIVE_MINUTES("5_minutes", 5 * 60_000L),
+    ONE_HOUR("1_hour", 60 * 60_000L),
+    ALWAYS("always", null),
+    ;
+
+    /**
+     * Whether the app, coming back, opens a new search.
+     *
+     * [awayMillis] is how long the app was in the background: null when
+     * unknown, below zero when the clock was moved back while it was away,
+     * which counts as not long enough. [coldStartOpens] is what "Open app to"
+     * opens on a cold start, null on a return to an app that kept running.
+     * Any of the [blockers] leaves the screen as it is.
+     */
+    fun opensSearch(
+        awayMillis: Long?,
+        coldStartOpens: LaunchDestination?,
+        blockers: Set<NewSearchBlocker>,
+    ): Boolean {
+        if (this == NEVER || blockers.isNotEmpty()) return false
+        // The launch opens a new search of its own: one is enough.
+        if (coldStartOpens == LaunchDestination.SEARCH) return false
+        val threshold = thresholdMillis ?: return true
+        if (awayMillis == null || awayMillis < 0) return false
+        return awayMillis > threshold
+    }
+
+    companion object {
+        fun fromStorage(value: String?): NewSearchAfter =
+            entries.firstOrNull { it.key == value } ?: NEVER
+    }
+}
+
+/** What keeps "New search after" from opening a new search on a return. */
+enum class NewSearchBlocker {
+    /** A link or a sent tab brought the app back with a page. */
+    OPENED_FOR_PAGE,
+
+    /** Sound or video plays, or a video is full screen. */
+    MEDIA,
+
+    /** A sheet is up (Settings, the sign-in, the bookmarks), or a preview card floats. */
+    SHEET,
+
+    /** The page asks something: a site's dialog, a permission, a download. */
+    DIALOG,
+    FIND_BAR,
+    READER,
+
+    /** The private page on screen is locked. */
+    PRIVATE_LOCK,
+
+    /** The onboarding is up. */
+    ONBOARDING,
+
+    /** The page on screen is already an empty new page with its search. */
+    SEARCH_OPEN,
+}
+
+/**
  * How many essentials sit on one row of the start-page grid.
  *
  * A local layout preference stored under [BrowserSettings.KEY_ESSENTIALS_COLUMNS]
@@ -145,6 +211,9 @@ object BrowserSettings {
     /** The share sheet's last save: a bookmark opened the next share there. */
     const val KEY_SHARE_LAST_WAS_BOOKMARK = "share_last_was_bookmark"
     const val KEY_LAUNCH_DESTINATION = "launch_destination"
+    const val KEY_NEW_SEARCH_AFTER = "new_search_after"
+    /** When the app last went to the background, in epoch milliseconds. */
+    const val KEY_LEFT_APP_AT = "left_app_at"
     const val KEY_SPACES_FULL_SCREEN = "spaces_full_screen"
 
     /** Where the earlier "open into search" switch left its answer; read, never written. */
@@ -442,6 +511,37 @@ object BrowserSettings {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_LAUNCH_DESTINATION, destination.key)
+            .apply()
+    }
+
+    /** After how long away a return opens a new search; never when not chosen. */
+    fun getNewSearchAfter(context: Context): NewSearchAfter =
+        NewSearchAfter.fromStorage(
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_NEW_SEARCH_AFTER, null),
+        )
+
+    fun setNewSearchAfter(context: Context, choice: NewSearchAfter) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_NEW_SEARCH_AFTER, choice.key)
+            .apply()
+    }
+
+    /**
+     * When the app last went to the background; null when it never did, as on
+     * the first start. Kept on disk, so a cold start after the system ended
+     * the app knows how long it was away.
+     */
+    fun getLeftAppAt(context: Context): Long? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return if (prefs.contains(KEY_LEFT_APP_AT)) prefs.getLong(KEY_LEFT_APP_AT, 0L) else null
+    }
+
+    fun setLeftAppAt(context: Context, millis: Long) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_LEFT_APP_AT, millis)
             .apply()
     }
 

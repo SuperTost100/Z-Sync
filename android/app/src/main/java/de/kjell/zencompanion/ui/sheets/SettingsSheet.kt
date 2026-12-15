@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Public
 import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -71,6 +72,7 @@ import de.kjell.zencompanion.data.BrowserControlsMode
 import de.kjell.zencompanion.data.TabLayout
 import de.kjell.zencompanion.data.ForceDarkSchedule
 import de.kjell.zencompanion.data.LaunchDestination
+import de.kjell.zencompanion.data.NewSearchAfter
 import de.kjell.zencompanion.data.SaveKind
 import de.kjell.zencompanion.data.SearchEngine
 import de.kjell.zencompanion.data.SearchEngineValidation
@@ -140,6 +142,7 @@ fun SettingsSheet(
     onSetBookmarkSourceEnabled: (BookmarksSource, Boolean) -> Unit,
     onSetBookmarksZenToolbarOnly: (Boolean) -> Unit,
     onSetLaunchDestination: (LaunchDestination) -> Unit,
+    onSetNewSearchAfter: (NewSearchAfter) -> Unit,
     onSetSpacesFullScreen: (Boolean) -> Unit,
     onSetPeekSpaceTabs: (Boolean) -> Unit,
     onSetKeptPageLifetime: (KeptPageLifetime) -> Unit,
@@ -394,6 +397,11 @@ fun SettingsSheet(
                     launchDestination = preferences.launchDestination,
                     signedIn = signedIn,
                     onSetLaunchDestination = onSetLaunchDestination,
+                )
+
+                SettingsNewSearchAfterRow(
+                    choice = preferences.newSearchAfter,
+                    onSetNewSearchAfter = onSetNewSearchAfter,
                 )
 
                 SettingsNavRow(
@@ -863,6 +871,74 @@ private fun SettingsLaunchDestinationRow(
     }
 }
 
+/**
+ * "New search after", right under "Open app to", with what the choice does on
+ * its own line underneath.
+ */
+@Composable
+private fun SettingsNewSearchAfterRow(
+    choice: NewSearchAfter,
+    onSetNewSearchAfter: (NewSearchAfter) -> Unit,
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    val options = NewSearchAfter.entries
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            ZenListItem(
+                headline = stringResource(R.string.settings_new_search_after),
+                onClick = { menuExpanded = true },
+                leadingContent = {
+                    Icon(
+                        imageVector = Icons.Outlined.Schedule,
+                        contentDescription = null,
+                    )
+                },
+                trailingContent = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ZenListValue(stringResource(choice.labelRes()))
+                        Icon(
+                            imageVector = Icons.Outlined.ArrowDropDown,
+                            contentDescription = null,
+                        )
+                    }
+                },
+            )
+
+            // The value and its arrow sit at the row's end: the menu opens there.
+            Box(modifier = Modifier.align(Alignment.BottomEnd)) {
+                ZenMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                ) {
+                    ZenMenuGroup(index = 0, count = 1) {
+                        options.forEachIndexed { index, option ->
+                            ZenSelectableMenuItem(
+                                selected = option == choice,
+                                onClick = {
+                                    onSetNewSearchAfter(option)
+                                    menuExpanded = false
+                                },
+                                text = { Text(stringResource(option.labelRes())) },
+                                index = index,
+                                count = options.size,
+                                selectedLeadingIcon = { ZenMenuCheck() },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Text(
+            text = stringResource(choice.captionRes()),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+        )
+    }
+}
+
 /** Which screen the sheet shows; [parent] is where Back leads. */
 private enum class SettingsPage {
     MAIN, SEARCH, ESSENTIALS, BOOKMARKS, TABS, GLOBAL, PRIVACY, ADD_ENGINE, ZEN_SYNC, LICENSES,
@@ -917,6 +993,20 @@ private fun SettingsSubpage(
 private fun SaveKind.labelRes(): Int = when (this) {
     SaveKind.PINNED -> R.string.settings_save_kind_pinned
     SaveKind.NORMAL -> R.string.settings_save_kind_normal
+}
+
+private fun NewSearchAfter.labelRes(): Int = when (this) {
+    NewSearchAfter.NEVER -> R.string.settings_new_search_after_never
+    NewSearchAfter.FIVE_MINUTES -> R.string.settings_new_search_after_five_minutes
+    NewSearchAfter.ONE_HOUR -> R.string.settings_new_search_after_one_hour
+    NewSearchAfter.ALWAYS -> R.string.settings_new_search_after_always
+}
+
+private fun NewSearchAfter.captionRes(): Int = when (this) {
+    NewSearchAfter.NEVER -> R.string.settings_new_search_after_never_caption
+    NewSearchAfter.FIVE_MINUTES -> R.string.settings_new_search_after_five_minutes_caption
+    NewSearchAfter.ONE_HOUR -> R.string.settings_new_search_after_one_hour_caption
+    NewSearchAfter.ALWAYS -> R.string.settings_new_search_after_always_caption
 }
 
 private fun LaunchDestination.labelRes(): Int = when (this) {

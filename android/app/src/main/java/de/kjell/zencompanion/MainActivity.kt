@@ -83,6 +83,7 @@ import de.kjell.zencompanion.ui.screens.DrawerBackHandle
 import de.kjell.zencompanion.ui.screens.DrawerReturnStrip
 import de.kjell.zencompanion.ui.screens.LocalSpacesDrawer
 import de.kjell.zencompanion.ui.screens.MiniBrowserScreen
+import de.kjell.zencompanion.ui.screens.isBlank
 import de.kjell.zencompanion.ui.screens.MozillaSignInScreen
 import de.kjell.zencompanion.ui.screens.SpacesBrowserScreen
 import de.kjell.zencompanion.ui.screens.SpacesDrawerState
@@ -100,6 +101,7 @@ import de.kjell.zencompanion.data.BrowserControlsMode
 import de.kjell.zencompanion.data.BrowserSettings
 import de.kjell.zencompanion.data.ContentBlocking
 import de.kjell.zencompanion.data.LaunchDestination
+import de.kjell.zencompanion.data.NewSearchBlocker
 import de.kjell.zencompanion.data.reachable
 import de.kjell.zencompanion.data.OnboardingOpening
 import de.kjell.zencompanion.data.OnboardingStore
@@ -110,6 +112,7 @@ import de.kjell.zencompanion.ui.sendtab.SendTabHintBanner
 import de.kjell.zencompanion.ui.sendtab.SendTabHints
 import androidx.compose.ui.unit.dp
 import de.kjell.zencompanion.ui.sheets.ZenSheet
+import de.kjell.zencompanion.ui.sheets.ZenSheets
 import de.kjell.zencompanion.ui.theme.ZenTheme
 import de.kjell.zencompanion.ui.theme.ZenLayout
 import kotlinx.coroutines.CancellationException
@@ -130,6 +133,21 @@ private const val PENDING_LINK_KEY = "pendingIncomingLink"
 class MainActivity : FragmentActivity() {
     /** One instance for the activity's lifetime, shared with the composition. */
     private lateinit var appViewModel: AppViewModel
+
+    /**
+     * An activity this one started for its answer is up: a file picker, the
+     * save dialog, the default browser prompt. Leaving for it is no trip
+     * away. Cleared once this one is back in front.
+     */
+    internal var awaitsResult = false
+        private set
+
+    // Every activity result launcher starts its activity through here.
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) {
+        awaitsResult = true
+        super.startActivityForResult(intent, requestCode, options)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -193,6 +211,7 @@ class MainActivity : FragmentActivity() {
      */
     override fun onResume() {
         super.onResume()
+        awaitsResult = false
         PrivateTabLock.setInFront(true)
         // A playback service the system refused to start in the background
         // gets its second chance now that the app is in front.
@@ -334,7 +353,7 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
     // done, so no keyboard comes up over it.
     val launchedIntoOnboarding = remember { showOnboarding }
     val launchDeferred = incomingLink != null || showSettings || launchedIntoOnboarding
-    val launchDestination = remember { preferences.launchDestination }
+    val launchDestination = remember { viewModel.coldStartDestination }
     // A new tab with the field focused.
     val launchIntoSearch = !launchDeferred &&
         launchDestination == LaunchDestination.SEARCH
@@ -491,6 +510,9 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
     // resize) are not a trip away.
     val lifecycleOwner = LocalLifecycleOwner.current
     val onboardingUp = rememberUpdatedState(showOnboarding)
+    // Bumped on every resume: "New search after" looks at it once the app is
+    // in front again.
+    var resumes by remember { mutableIntStateOf(0) }
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -502,9 +524,15 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
                 // Start and every return to the foreground: collect tabs other
                 // devices sent while the app was away (or just now).
                 // Not while the onboarding is up: they would wait in memory only.
-                Lifecycle.Event.ON_RESUME -> if (!onboardingUp.value) viewModel.receiveSentTabs()
+                Lifecycle.Event.ON_RESUME -> {
+                    if (!onboardingUp.value) viewModel.receiveSentTabs()
+                    resumes++
+                }
                 Lifecycle.Event.ON_STOP ->
                     if ((context as? Activity)?.isChangingConfigurations != true) {
+                        // A file picker or a prompt this app opened is no
+                        // trip away: the reader comes straight back to the page.
+                        if ((context as? MainActivity)?.awaitsResult != true) viewModel.appWentAway()
                         pages.appWentToBackground()
                         // The browser is never left now: a pin still waiting to
                         // save goes through even if the process ends here.
@@ -561,6 +589,35 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
         viewModel.consumeLaunchDestination()
     }
 
+    // "New search after": back after long enough, a new page opens with its
+    // search, the way the launch's new search does. The page that was on
+    // screen stays in its tab.
+    LaunchedEffect(resumes) {
+        val away = viewModel.takeTimeAway() ?: return@LaunchedEffect
+        val session = pages.active
+        val state = session?.viewModel?.state?.value
+        val blockers = buildSet {
+            if (viewModel.incomingLink.value != null) add(NewSearchBlocker.OPENED_FOR_PAGE)
+            if (showOnboarding) add(NewSearchBlocker.ONBOARDING)
+            if (ZenSheets.shown > 0 || pages.peek != null) add(NewSearchBlocker.SHEET)
+            if (BackgroundPlayback.anyPlaying || PictureInPicture.inFullscreen) add(NewSearchBlocker.MEDIA)
+            if (session != null && state != null) {
+                // shortcut: the browser's own confirmations (close all pages,
+                // a failed pin, a translation download) are not seen here, so
+                // a new search can open over one. Upgrade if they move into
+                // the page's prompts.
+                if (session.prompts.isNotEmpty()) add(NewSearchBlocker.DIALOG)
+                if (state.findVisible) add(NewSearchBlocker.FIND_BAR)
+                if (state.readerArticle != null || state.readerLoading) add(NewSearchBlocker.READER)
+                if (PrivateTabLock.state.value.isLocked(session.privateLockId)) add(NewSearchBlocker.PRIVATE_LOCK)
+                if (session.isBlank(state)) add(NewSearchBlocker.SEARCH_OPEN)
+            }
+        }
+        if (preferences.newSearchAfter.opensSearch(away, coldStartOpens = null, blockers = blockers)) {
+            openBrowser(null, null)
+        }
+    }
+
     // A web link from another app: the reader chose Tara Browser for it, so it opens
     // on top of the spaces screen — signed out included. Consumed first, so
     // recomposition cannot open it twice.
@@ -568,6 +625,7 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
         val url = incomingLink ?: return@LaunchedEffect
         if (showOnboarding) return@LaunchedEffect
         viewModel.consumeIncomingLink()
+        viewModel.skipNewSearchAfterReturn()
         // A sheet would cover the page; openPage closes it too.
         showSettings = false
         openBrowser(url, null, fromAnotherApp = true)
@@ -608,6 +666,7 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
             sendHint = SendTabHints.forTabs(tabs)
             tabs.lastOrNull()?.let { newest ->
                 showSettings = false
+                viewModel.skipNewSearchAfterReturn()
                 openBrowser(newest.url, newest.title)
             }
         }
@@ -948,6 +1007,7 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
             onSetBookmarkSourceEnabled = { source, enabled -> viewModel.setBookmarkSourceEnabled(source, enabled) },
             onSetBookmarksZenToolbarOnly = { viewModel.setBookmarksZenToolbarOnly(it) },
             onSetLaunchDestination = { viewModel.setLaunchDestination(it) },
+            onSetNewSearchAfter = { viewModel.setNewSearchAfter(it) },
             onSetSpacesFullScreen = { viewModel.setSpacesFullScreen(it) },
             onSetPeekSpaceTabs = { viewModel.setPeekSpaceTabs(it) },
             onSetKeptPageLifetime = { viewModel.setKeptPageLifetime(it) },

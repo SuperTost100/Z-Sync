@@ -1443,7 +1443,7 @@ internal fun BrowserBookmarkSheetHost(viewModel: MiniBrowserViewModel, locked: B
     }
 }
 
-private fun PageSession.isBlank(state: MiniBrowserViewModel.State): Boolean =
+internal fun PageSession.isBlank(state: MiniBrowserViewModel.State): Boolean =
     startUrl.isEmpty() && state.currentUrl.isEmpty() && state.pageError == null
 
 /** What a new private page shows until something loads in it. */

@@ -7,6 +7,7 @@ import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.WindowInsets
@@ -53,6 +54,12 @@ internal val SheetContentBottomSpacing: Dp = 24.dp
  */
 internal fun Modifier.settingsSheetPage(): Modifier = fillMaxWidth().fillMaxHeight()
 
+/** The sheets up now: a return to the app opens no new search over one. */
+internal object ZenSheets {
+    /** Main thread. */
+    var shown = 0
+}
+
 /**
  * Native Material 3 modal sheet wrapper. Every sheet gets the standard
  * Material drag handle and the standard sheet top corners, so all of them
@@ -94,6 +101,10 @@ fun ZenSheet(
             setOf(SheetValue.Hidden, SheetValue.PartiallyExpanded, SheetValue.Expanded)
         },
     )
+    DisposableEffect(Unit) {
+        ZenSheets.shown++
+        onDispose { ZenSheets.shown-- }
+    }
     ModalBottomSheet(
         // A vetoed hide never reaches the reader: the state stays shown, so
         // a failed write keeps its draft on screen instead of stranding it.

@@ -17,6 +17,7 @@ import de.kjell.zencompanion.data.DemoCatalog
 import de.kjell.zencompanion.data.EssentialsColumns
 import de.kjell.zencompanion.data.ForceDarkSchedule
 import de.kjell.zencompanion.data.LaunchDestination
+import de.kjell.zencompanion.data.NewSearchAfter
 import de.kjell.zencompanion.data.OnboardingChoices
 import de.kjell.zencompanion.data.SaveKind
 import de.kjell.zencompanion.data.SearchEngine
@@ -205,6 +206,8 @@ data class PreferencesState(
     val bookmarksZenToolbarOnly: Boolean = false,
     /** What a cold start opens: the tab switcher (default), search, last tab or spaces. */
     val launchDestination: LaunchDestination = LaunchDestination.TABS,
+    /** After how long away a return opens a new search: never (default), 5 minutes, 1 hour, always. */
+    val newSearchAfter: NewSearchAfter = NewSearchAfter.NEVER,
     /** The spaces open over the whole width, with a handle at the start edge to go back. */
     val spacesFullScreen: Boolean = false,
     /** A tab tapped in a space floats over the spaces as a preview card. */
@@ -241,6 +244,10 @@ interface PreferencesRepository {
     fun setBookmarkSourceEnabled(source: BookmarksSource, enabled: Boolean)
     fun setBookmarksZenToolbarOnly(enabled: Boolean)
     fun setLaunchDestination(destination: LaunchDestination)
+    fun setNewSearchAfter(choice: NewSearchAfter)
+    /** When the app last went to the background (epoch ms), or null. */
+    fun leftAppAt(): Long?
+    fun setLeftAppAt(millis: Long)
     fun setSpacesFullScreen(enabled: Boolean)
     fun setPeekSpaceTabs(enabled: Boolean)
     fun setKeptPageLifetime(lifetime: KeptPageLifetime)
@@ -273,6 +280,7 @@ internal class AndroidPreferencesRepository(private val context: Context) : Pref
         bookmarksZenEnabled = BrowserSettings.getBookmarkSourceSwitches(context).zenEnabled,
         bookmarksZenToolbarOnly = BrowserSettings.getBookmarksZenToolbarOnly(context),
         launchDestination = BrowserSettings.getLaunchDestination(context),
+        newSearchAfter = BrowserSettings.getNewSearchAfter(context),
         spacesFullScreen = BrowserSettings.getSpacesFullScreen(context),
         peekSpaceTabs = BrowserSettings.getPeekSpaceTabs(context),
         keptPageLifetime = BrowserSettings.getKeptPageLifetime(context),
@@ -306,6 +314,13 @@ internal class AndroidPreferencesRepository(private val context: Context) : Pref
 
     override fun setLaunchDestination(destination: LaunchDestination) =
         BrowserSettings.setLaunchDestination(context, destination)
+
+    override fun setNewSearchAfter(choice: NewSearchAfter) =
+        BrowserSettings.setNewSearchAfter(context, choice)
+
+    override fun leftAppAt(): Long? = BrowserSettings.getLeftAppAt(context)
+
+    override fun setLeftAppAt(millis: Long) = BrowserSettings.setLeftAppAt(context, millis)
 
     override fun setSpacesFullScreen(enabled: Boolean) =
         BrowserSettings.setSpacesFullScreen(context, enabled)
@@ -427,6 +442,20 @@ class AppViewModel(
     private val _preferences = MutableStateFlow(preferencesRepository.load())
     val preferences: StateFlow<PreferencesState> = _preferences
 
+    /**
+     * What this cold start opens: "Open app to", or a new search once "New
+     * search after" finds the app was away long enough. Read at the start,
+     * before this run notes a leave of its own.
+     */
+    val coldStartDestination: LaunchDestination = _preferences.value.let { saved ->
+        val away = preferencesRepository.leftAppAt()?.let { now() - it }
+        if (saved.newSearchAfter.opensSearch(away, coldStartOpens = saved.launchDestination, blockers = emptySet())) {
+            LaunchDestination.SEARCH
+        } else {
+            saved.launchDestination
+        }
+    }
+
     private val _activity = MutableStateFlow(ActivityState())
     val activity: StateFlow<ActivityState> = _activity
 
@@ -478,6 +507,12 @@ class AppViewModel(
     // A cold start is the only open that counts: one process launch, one
     // consideration of where the app should open.
     private var launchArmed = true
+
+    /**
+     * When the app went to the background in this run, until the return is
+     * looked at: what tells a return from a pause (a dialog, a permission).
+     */
+    private var leftAt: Long? = null
 
     private fun BrowserState.withCachedSnapshot(): BrowserState {
         if (_session.value == null) return this
@@ -1104,7 +1139,7 @@ class AppViewModel(
     fun appCameToForeground() {
         if (!launchArmed) return
         launchArmed = false
-        when (_preferences.value.launchDestination) {
+        when (coldStartDestination) {
             LaunchDestination.TABS -> Unit
             LaunchDestination.LAST_TAB -> _launchPending.value = LaunchDestination.LAST_TAB
             LaunchDestination.SEARCH -> {
@@ -1120,6 +1155,33 @@ class AppViewModel(
 
     fun consumeLaunchDestination() {
         _launchPending.value = null
+    }
+
+    /** The app went to the background. */
+    fun appWentAway() {
+        val at = now()
+        leftAt = at
+        preferencesRepository.setLeftAppAt(at)
+    }
+
+    /**
+     * How long the app was in the background, once per return. Null when it
+     * did not leave in this run, or when the return already opened a page.
+     */
+    fun takeTimeAway(): Long? {
+        val at = leftAt ?: return null
+        leftAt = null
+        return now() - at
+    }
+
+    /** The return brought a page of its own, such as a link: no new search. */
+    fun skipNewSearchAfterReturn() {
+        leftAt = null
+    }
+
+    fun setNewSearchAfter(choice: NewSearchAfter) {
+        preferencesRepository.setNewSearchAfter(choice)
+        _preferences.value = _preferences.value.copy(newSearchAfter = choice)
     }
 
     /**

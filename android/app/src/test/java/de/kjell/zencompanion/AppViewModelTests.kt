@@ -15,6 +15,7 @@ import de.kjell.zencompanion.data.EssentialsColumns
 import de.kjell.zencompanion.data.ForceDarkSchedule
 import de.kjell.zencompanion.data.KeptPageLifetime
 import de.kjell.zencompanion.data.LaunchDestination
+import de.kjell.zencompanion.data.NewSearchAfter
 import de.kjell.zencompanion.data.OnboardingChoices
 import de.kjell.zencompanion.data.OpenPagesStore
 import de.kjell.zencompanion.data.SaveKind
@@ -406,6 +407,93 @@ class AppViewModelTests {
 
     private fun launchPreferences(destination: LaunchDestination) =
         FakePreferencesRepository().apply { state = state.copy(launchDestination = destination) }
+
+    private fun awayPreferences(destination: LaunchDestination, after: NewSearchAfter, leftAt: Long?) =
+        launchPreferences(destination).apply {
+            state = state.copy(newSearchAfter = after)
+            this.leftAt = leftAt
+        }
+
+    @Test
+    fun aColdStartAfterLongEnoughOpensANewSearch() = runTest(mainDispatcherRule.testDispatcher) {
+        val prefs = awayPreferences(LaunchDestination.LAST_TAB, NewSearchAfter.FIVE_MINUTES, leftAt = 1_000L)
+        val vm = newViewModel(preferences = prefs, now = { 1_000L + 10 * 60_000L })
+
+        assertEquals(LaunchDestination.SEARCH, vm.coldStartDestination)
+        vm.appCameToForeground()
+        assertEquals(LaunchDestination.SEARCH, vm.launchPending.value)
+    }
+
+    @Test
+    fun aQuickColdStartFollowsOpenAppTo() = runTest(mainDispatcherRule.testDispatcher) {
+        val prefs = awayPreferences(LaunchDestination.LAST_TAB, NewSearchAfter.ONE_HOUR, leftAt = 1_000L)
+        val vm = newViewModel(preferences = prefs, now = { 1_000L + 10 * 60_000L })
+
+        assertEquals(LaunchDestination.LAST_TAB, vm.coldStartDestination)
+        vm.appCameToForeground()
+        assertEquals(LaunchDestination.LAST_TAB, vm.launchPending.value)
+    }
+
+    @Test
+    fun neverLeavesTheColdStartAsItWas() = runTest(mainDispatcherRule.testDispatcher) {
+        val prefs = awayPreferences(LaunchDestination.TABS, NewSearchAfter.NEVER, leftAt = 0L)
+        val vm = newViewModel(preferences = prefs, now = { 30L * 24 * 3_600_000L })
+
+        assertEquals(LaunchDestination.TABS, vm.coldStartDestination)
+        vm.appCameToForeground()
+        assertNull(vm.launchPending.value)
+    }
+
+    @Test
+    fun aColdStartIntoANewSearchStaysOneSearch() = runTest(mainDispatcherRule.testDispatcher) {
+        val prefs = awayPreferences(LaunchDestination.SEARCH, NewSearchAfter.ALWAYS, leftAt = 0L)
+        val vm = newViewModel(preferences = prefs, now = { 3_600_000L })
+
+        assertEquals(LaunchDestination.SEARCH, vm.coldStartDestination)
+        vm.appCameToForeground()
+        assertEquals(LaunchDestination.SEARCH, vm.launchPending.value)
+        vm.consumeLaunchDestination()
+        assertNull("the launch is the return: nothing more opens", vm.takeTimeAway())
+    }
+
+    @Test
+    fun onlyALeaveMakesAReturn() = runTest(mainDispatcherRule.testDispatcher) {
+        var clock = 5_000L
+        val prefs = awayPreferences(LaunchDestination.TABS, NewSearchAfter.FIVE_MINUTES, leftAt = null)
+        val vm = newViewModel(preferences = prefs, now = { clock })
+        vm.appCameToForeground()
+
+        assertNull("a pause only: the app never left", vm.takeTimeAway())
+
+        vm.appWentAway()
+        assertEquals("kept for the next cold start", 5_000L, prefs.leftAt)
+        clock += 420_000L
+        assertEquals(420_000L, vm.takeTimeAway())
+        assertNull("one look per return", vm.takeTimeAway())
+    }
+
+    @Test
+    fun aReturnThatOpenedAPageOpensNoSearch() = runTest(mainDispatcherRule.testDispatcher) {
+        val vm = newViewModel(preferences = awayPreferences(LaunchDestination.TABS, NewSearchAfter.ALWAYS, leftAt = null))
+        vm.appCameToForeground()
+
+        vm.appWentAway()
+        vm.skipNewSearchAfterReturn()
+
+        assertNull(vm.takeTimeAway())
+    }
+
+    @Test
+    fun newSearchAfterIsNeverByDefaultAndPersists() = runTest(mainDispatcherRule.testDispatcher) {
+        val prefs = FakePreferencesRepository()
+        val vm = newViewModel(preferences = prefs)
+        assertEquals(NewSearchAfter.NEVER, vm.preferences.value.newSearchAfter)
+
+        vm.setNewSearchAfter(NewSearchAfter.ONE_HOUR)
+
+        assertEquals(NewSearchAfter.ONE_HOUR, vm.preferences.value.newSearchAfter)
+        assertEquals(NewSearchAfter.ONE_HOUR, prefs.state.newSearchAfter)
+    }
 
     @Test
     fun newSearchAsksOnceOnAColdStart() = runTest(mainDispatcherRule.testDispatcher) {
@@ -1147,6 +1235,7 @@ private class FakePreferencesRepository : PreferencesRepository {
     var reviewRequested = false
     var reviewArmed = false
     var lastReviewAt: Long? = null
+    var leftAt: Long? = null
 
     override fun load(): PreferencesState = state
 
@@ -1183,6 +1272,16 @@ private class FakePreferencesRepository : PreferencesRepository {
 
     override fun setLaunchDestination(destination: LaunchDestination) {
         state = state.copy(launchDestination = destination)
+    }
+
+    override fun setNewSearchAfter(choice: NewSearchAfter) {
+        state = state.copy(newSearchAfter = choice)
+    }
+
+    override fun leftAppAt(): Long? = leftAt
+
+    override fun setLeftAppAt(millis: Long) {
+        leftAt = millis
     }
 
     override fun setSpacesFullScreen(enabled: Boolean) {

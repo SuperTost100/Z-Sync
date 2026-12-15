@@ -202,6 +202,15 @@
     <string name="settings_launch_destination_tabs">Tab switcher</string>
     <string name="settings_launch_destination_last_tab">Last tab</string>
     <string name="settings_launch_destination_spaces">Spaces</string>
+    <string name="settings_new_search_after">New search after</string>
+    <string name="settings_new_search_after_never">Never</string>
+    <string name="settings_new_search_after_five_minutes">5 minutes away</string>
+    <string name="settings_new_search_after_one_hour">1 hour away</string>
+    <string name="settings_new_search_after_always">Always</string>
+    <string name="settings_new_search_after_never_caption">A cold start always opens what Open app to says.</string>
+    <string name="settings_new_search_after_five_minutes_caption">After more than 5 minutes away the app opens a new search. Before that it opens what Open app to says.</string>
+    <string name="settings_new_search_after_one_hour_caption">After more than 1 hour away the app opens a new search. Before that it opens what Open app to says.</string>
+    <string name="settings_new_search_after_always_caption">Every return to the app opens a new search.</string>
     <string name="settings_spaces_full_screen">Show spaces full screen</string>
     <string name="settings_about_section">About</string>
     <string name="settings_browsing_section">Browsing</string>
