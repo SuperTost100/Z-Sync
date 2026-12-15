@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Observation
 import UIKit
 import WebKit
@@ -159,6 +160,10 @@ enum FilterListUpdates {
     /// Checked once a day. A list that hasn't changed costs one small request
     /// ("only if changed"), answered with 304 and no body.
     static let interval: TimeInterval = 24 * 60 * 60
+    /// On a cellular or Low Data Mode connection a list is checked only once
+    /// it is this old: a changed list costs megabytes, and a week-old copy
+    /// still blocks nearly everything a fresh one does.
+    static let expensiveNetworkAge: TimeInterval = 7 * 24 * 60 * 60
     /// Well above the real lists, so a broken server can't fill the phone.
     static let maxBytes = 16 * 1024 * 1024
     /// The smallest real list (Peter Lowe's) has about 3,500 rules, the biggest
@@ -169,6 +174,21 @@ enum FilterListUpdates {
     static func isDue(lastCheck: Date?, now: Date) -> Bool {
         guard let lastCheck else { return true }
         return now.timeIntervalSince(lastCheck) >= interval || lastCheck > now
+    }
+
+    /// Whether a list may download over a cellular or Low Data Mode
+    /// connection: never checked, checked a week ago or more, or after the
+    /// clock moved back.
+    static func allowsExpensiveNetwork(lastCheck: Date?, now: Date) -> Bool {
+        guard let lastCheck else { return true }
+        return now.timeIntervalSince(lastCheck) >= expensiveNetworkAge || lastCheck > now
+    }
+
+    /// Whether a due list is fetched now: on a cellular or Low Data Mode
+    /// connection only once it is old enough for that.
+    static func mayDownload(lastCheck: Date?, now: Date, expensiveNetwork: Bool) -> Bool {
+        isDue(lastCheck: lastCheck, now: now)
+            && (!expensiveNetwork || allowsExpensiveNetwork(lastCheck: lastCheck, now: now))
     }
 
     /// What one answer means for the list: a 304 keeps the file, a 200 brings
@@ -321,6 +341,15 @@ final class ContentBlocker {
     /// A list's text is on disk but its rules could not compile: the next
     /// daily check tries again even when the server sends no new copy (a 304).
     @ObservationIgnored private var needsCompile = false
+    /// New lists are on disk but were not compiled yet: the update that
+    /// downloaded them was stopped. The next one compiles them.
+    @ObservationIgnored private var pendingLoad = false
+    /// The lists read at launch. An update waits for it, so two loads never
+    /// run at once and a stopped update can't hold back the launch's lists.
+    @ObservationIgnored private var launchLoad: Task<Void, Never>?
+    /// The update running while the app is in the background, if any.
+    @ObservationIgnored private var backgroundUpdate: Task<Void, Never>?
+    @ObservationIgnored private var backgroundObserver: NSObjectProtocol?
     /// Counts started loads. Only the newest one publishes, so an older load
     /// that finishes late cannot replace newer rules or clean them up.
     @ObservationIgnored private var loadGeneration = 0
@@ -336,22 +365,52 @@ final class ContentBlocker {
         settings = loadSettings()
         consentBundle = Bundle.main.url(forResource: "autoconsent", withExtension: "js")
             .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
-        Task {
+        launchLoad = Task {
             // The lists compiled last time, at once: pages are protected from
             // the first moment, while the current texts are read and checked.
             await restoreCompiledLists()
             await loadLists()
-            await updateIfDue()
         }
-        // An app left open for days still updates: checked each time it comes
-        // back, throttled by the same daily interval.
-        foregroundObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        // Updates wait until the app leaves the screen. Compiling a changed
+        // list holds the main thread for about a second, because WebKit parses
+        // the rules there, and the downloads compete with the page the reader
+        // just opened. Checked each time the app goes to the background,
+        // throttled by the same daily interval.
+        backgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateInBackground() }
+        }
+        // Back on screen: an update still running stops before its next
+        // download or compile, and the next background picks it up.
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.backgroundUpdate?.cancel() }
+        }
+    }
+
+    /// Runs the update under a background task, so iOS gives it time to
+    /// finish once the app is off screen. When that time runs out the update
+    /// stops; downloads already saved stay on disk.
+    private func updateInBackground() {
+        guard backgroundUpdate == nil else { return }
+        var assertion = UIBackgroundTaskIdentifier.invalid
+        let end = {
+            guard assertion != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(assertion)
+            assertion = .invalid
+        }
+        assertion = UIApplication.shared.beginBackgroundTask(withName: "Content blocking lists") { [weak self] in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                Task { await self.updateIfDue() }
+                self?.backgroundUpdate?.cancel()
+                end()
             }
+        }
+        backgroundUpdate = Task {
+            await updateIfDue()
+            backgroundUpdate = nil
+            end()
         }
     }
 
@@ -362,19 +421,32 @@ final class ContentBlocker {
         // Nothing to keep current while both list switches are off.
         guard settings.ads || settings.trackers else { return }
         let now = Date()
-        var states = Self.stateStore().load()
+        let states = Self.stateStore().load()
         // Each list is decided alone: the one that failed is retried, the one
         // checked a minute ago waits for tomorrow.
         let due = FilterList.all.filter { FilterListUpdates.isDue(lastCheck: states[$0.id]?.checkedAt, now: now) }
-        guard !due.isEmpty else { return }
+        guard !due.isEmpty || pendingLoad else { return }
         updating = true
         defer { updating = false }
-        let result = await Self.download(due, states: states, now: now)
-        states = result.states
-        Self.stateStore().save(states)
-        // An unchanged list still needs a load when an earlier compile of it
-        // failed: the text is on disk, so only compiling was left.
-        if result.changed || needsCompile { await loadLists() }
+        await launchLoad?.value
+        // On cellular or Low Data Mode only lists a week old are fetched. The
+        // others aren't even read, so leaving the app there costs nothing.
+        var expensive = false
+        if !due.isEmpty { expensive = await Self.onExpensiveNetwork() }
+        let fetching = due.filter {
+            FilterListUpdates.mayDownload(lastCheck: states[$0.id]?.checkedAt, now: now, expensiveNetwork: expensive)
+        }
+        if !fetching.isEmpty {
+            let result = await Self.download(fetching, states: states, now: now)
+            Self.stateStore().save(result.states)
+            // An unchanged list still needs a load when an earlier compile of
+            // it failed: the text is on disk, so only compiling was left.
+            if result.changed || needsCompile { pendingLoad = true }
+        }
+        // Stopped: the lists on disk compile the next time the app leaves, or
+        // at the next launch, which reads them anyway.
+        guard pendingLoad, !Task.isCancelled else { return }
+        if await loadLists() { pendingLoad = false }
     }
 
     /// The compiled lists last used, looked up by the identifier saved after
@@ -482,7 +554,10 @@ final class ContentBlocker {
 
     // MARK: - Lists
 
-    private func loadLists() async {
+    /// False when it stopped or a newer load replaced it, so nothing of it
+    /// was published.
+    @discardableResult
+    private func loadLists() async -> Bool {
         loadGeneration += 1
         let generation = loadGeneration
         // Read and compile everything first and publish afterwards in one
@@ -509,6 +584,9 @@ final class ContentBlocker {
         var parsedLists: [String: BlockList] = [:]
         var readAll = true
         for list in FilterList.all {
+            // A stopped update leaves the rules in use; lists WebKit already
+            // compiled for it are looked up, not compiled, next time.
+            if Task.isCancelled { return false }
             let parsed: BlockList
             if let cached {
                 guard let hit = cached[list.id] else { continue }
@@ -539,6 +617,7 @@ final class ContentBlocker {
         // Compiled after the request rules, so a rejected selector here can
         // only leave element hiding off. A failure keeps the previous rules.
         var clearsCosmetic = false
+        if Task.isCancelled { return false }
         if let cosmeticFilters {
             if let ruleList = await Self.cosmeticRuleList(for: cosmeticFilters) {
                 compiledCosmetic = ruleList
@@ -551,7 +630,7 @@ final class ContentBlocker {
             }
         }
         // A newer load started meanwhile: its results are the ones to publish.
-        guard generation == loadGeneration else { return }
+        guard generation == loadGeneration else { return false }
         lists = loaded
         for (id, ruleList) in compiled {
             ruleLists[id] = ruleList
@@ -578,8 +657,9 @@ final class ContentBlocker {
         // compile leaves the previous rules active and on disk.
         var keeping = Set(ruleLists.values.compactMap(\.identifier))
         if let identifier = cosmeticRuleList?.identifier { keeping.insert(identifier) }
-        guard generation == loadGeneration else { return }
+        guard generation == loadGeneration else { return true }
         await removeStaleRuleLists(keeping: keeping, generation: generation)
+        return true
     }
 
     /// The list to use: the downloaded copy when it is accepted and at least as
@@ -671,18 +751,20 @@ final class ContentBlocker {
         // Each retry drops only the selector the error names, so a list with a
         // handful of bad selectors still compiles; the budget keeps a list the
         // error reports badly from costing unlimited compiles.
-        guard retries > 0,
-              let error,
-              let reduced = droppingNamedSelectors(from: json, error: error),
-              reduced != json else { return nil }
+        guard retries > 0, let error else { return nil }
+        let message = error.localizedDescription
+        // Reading and rewriting megabytes of JSON: kept off the main actor.
+        let reduced = await Task.detached(priority: .utility) {
+            Self.droppingNamedSelectors(from: json, message: message).flatMap { $0 == json ? nil : $0 }
+        }.value
+        guard let reduced else { return nil }
         return await compiledCosmetic(reduced, store: store, retries: retries - 1)
     }
 
     /// `json` without the selectors the compile error names. A rule carries up
     /// to 250 selectors in one string, so one bad selector used to cost its
     /// whole chunk; the rule is split and only the named selectors are dropped.
-    private nonisolated static func droppingNamedSelectors(from json: String, error: Error) -> String? {
-        let message = error.localizedDescription
+    private nonisolated static func droppingNamedSelectors(from json: String, message: String) -> String? {
         guard let data = json.data(using: .utf8),
               let rules = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { return nil }
         var changed = false
@@ -734,6 +816,8 @@ final class ContentBlocker {
         var states = states
         var changed = false
         for list in lists {
+            // Stopped: the lists not reached yet are still due next time.
+            if Task.isCancelled { break }
             let file = downloadedFile(list)
             // Validators only count while the file they describe is usable: a
             // cache that is missing or rejected is asked for in full, so a 200
@@ -742,7 +826,8 @@ final class ContentBlocker {
             let cached = try? String(contentsOf: file, encoding: .utf8)
             let usable = cached.flatMap { FilterListUpdates.accept($0) } != nil
             let validators = usable ? state.validators : .none
-            switch await fetch(list.url, validators: validators) {
+            let anyNetwork = FilterListUpdates.allowsExpensiveNetwork(lastCheck: state.checkedAt, now: now)
+            switch await fetch(list.url, validators: validators, anyNetwork: anyNetwork) {
             case .notModified:
                 states[list.id] = FilterListState(etag: state.etag, lastModified: state.lastModified, checkedAt: now)
             case let .downloaded(text, validators):
@@ -758,10 +843,35 @@ final class ContentBlocker {
         return (states, changed)
     }
 
-    /// One list's answer, decided by `outcome`: a 304 costs no body.
-    private nonisolated static func fetch(_ url: URL, validators: FilterListValidators) async -> FilterListDownload {
+    /// Whether the connection right now is cellular, a personal hotspot or in
+    /// Low Data Mode, read once.
+    private nonisolated static func onExpensiveNetwork() async -> Bool {
+        let monitor = NWPathMonitor()
+        let paths = AsyncStream<NWPath> { continuation in
+            monitor.pathUpdateHandler = { continuation.yield($0) }
+            continuation.onTermination = { _ in
+                monitor.pathUpdateHandler = nil
+                monitor.cancel()
+            }
+            monitor.start(queue: DispatchQueue(label: "de.kjell.zencompanion.content-blocking.path"))
+        }
+        for await path in paths {
+            return path.isExpensive || path.isConstrained
+        }
+        return false
+    }
+
+    /// One list's answer, decided by `outcome`: a 304 costs no body. Unless
+    /// `anyNetwork`, a cellular or Low Data Mode connection fails the request
+    /// at once (the phone may have left Wi-Fi since the check above), which
+    /// leaves the list due for the next check.
+    private nonisolated static func fetch(
+        _ url: URL, validators: FilterListValidators, anyNetwork: Bool
+    ) async -> FilterListDownload {
         var request = URLRequest(url: url, timeoutInterval: 30)
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.allowsExpensiveNetworkAccess = anyNetwork
+        request.allowsConstrainedNetworkAccess = anyNetwork
         for (field, value) in validators.requestHeaders {
             request.setValue(value, forHTTPHeaderField: field)
         }

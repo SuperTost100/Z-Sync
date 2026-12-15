@@ -246,6 +246,28 @@ final class ContentBlockingTests: XCTestCase {
         XCTAssertTrue(FilterListUpdates.isDue(lastCheck: now.addingTimeInterval(60), now: now))
     }
 
+    func testCellularWaitsAWeekButWiFiKeepsTheDailyCheck() {
+        XCTAssertEqual(FilterListUpdates.expensiveNetworkAge, 7 * 24 * 60 * 60)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let day = FilterListUpdates.interval
+        let dayOld = now.addingTimeInterval(-day)
+        let almostAWeek = now.addingTimeInterval(-FilterListUpdates.expensiveNetworkAge + 1)
+        let aWeek = now.addingTimeInterval(-FilterListUpdates.expensiveNetworkAge)
+        // Wi-Fi: the daily schedule alone decides.
+        XCTAssertTrue(FilterListUpdates.mayDownload(lastCheck: dayOld, now: now, expensiveNetwork: false))
+        XCTAssertFalse(FilterListUpdates.mayDownload(lastCheck: now.addingTimeInterval(-day + 1), now: now, expensiveNetwork: false))
+        // Cellular or Low Data Mode: due lists wait until they are a week old.
+        XCTAssertFalse(FilterListUpdates.mayDownload(lastCheck: dayOld, now: now, expensiveNetwork: true))
+        XCTAssertFalse(FilterListUpdates.mayDownload(lastCheck: almostAWeek, now: now, expensiveNetwork: true))
+        XCTAssertTrue(FilterListUpdates.mayDownload(lastCheck: aWeek, now: now, expensiveNetwork: true))
+        // Never checked (a first install), or a clock set back: fetched anywhere.
+        XCTAssertTrue(FilterListUpdates.mayDownload(lastCheck: nil, now: now, expensiveNetwork: true))
+        XCTAssertTrue(FilterListUpdates.mayDownload(lastCheck: now.addingTimeInterval(60), now: now, expensiveNetwork: true))
+        // The request's own flag follows the same age.
+        XCTAssertFalse(FilterListUpdates.allowsExpensiveNetwork(lastCheck: dayOld, now: now))
+        XCTAssertTrue(FilterListUpdates.allowsExpensiveNetwork(lastCheck: aWeek, now: now))
+    }
+
     func testDownloadsMustBeRealFilterLists() {
         XCTAssertNil(FilterListUpdates.accept("<html>Service unavailable</html>"))
         XCTAssertNil(FilterListUpdates.accept("[Adblock Plus 2.0]\n||ads.example^\n"))
