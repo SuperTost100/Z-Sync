@@ -3,13 +3,16 @@ package de.kjell.zencompanion.data
 import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.net.ConnectivityManager
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import de.kjell.zencompanion.BuildConfig
 import de.kjell.zencompanion.util.moveOver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -275,6 +278,52 @@ internal object FilterListUpdates {
     fun isDue(lastCheck: Long, now: Long): Boolean = lastCheck <= 0 || now - lastCheck >= INTERVAL_MS || lastCheck > now
 
     /**
+     * On a metered connection (mobile data, a hotspot, Data Saver's networks)
+     * a list is checked only once it is this old: a changed list costs
+     * megabytes, and a week-old copy still blocks nearly everything a fresh
+     * one does.
+     */
+    const val METERED_AGE_MS = 7 * INTERVAL_MS
+
+    /**
+     * Whether a due list is fetched now: on a metered connection only when it
+     * was never checked, was checked a week ago or more, or the clock moved
+     * back.
+     */
+    fun mayDownload(lastCheck: Long, now: Long, metered: Boolean): Boolean =
+        isDue(lastCheck, now) &&
+            (!metered || lastCheck <= 0 || now - lastCheck >= METERED_AGE_MS || lastCheck > now)
+
+    /** No update in the first half minute after the app comes to the front: the reader is opening a page. */
+    const val AFTER_START_MS = 30_000L
+
+    /** Nor within ten seconds of a page starting or finishing to load. */
+    const val AFTER_PAGE_MS = 10_000L
+
+    /**
+     * A load that never reported its end (its page was closed meanwhile)
+     * stops counting after two minutes.
+     */
+    const val LONGEST_PAGE_LOAD_MS = 120_000L
+
+    /**
+     * Whether an update may download or parse now, on the uptime clock:
+     * [activeSince] is when the app last came to the front, [pageStartedAt]
+     * and [pageFinishedAt] when a page last started and finished loading
+     * (0 for never). An update competes with a page for the network and the
+     * processor, so it waits until the reader has one.
+     *
+     * shortcut: one start and one finish for all pages, so a page finishing
+     * while another still loads reads as idle after [AFTER_PAGE_MS]; count
+     * loads per web view if that turns out to matter.
+     */
+    fun isQuiet(now: Long, activeSince: Long, pageStartedAt: Long, pageFinishedAt: Long): Boolean {
+        if (now - activeSince < AFTER_START_MS) return false
+        val loading = pageStartedAt > pageFinishedAt && now - pageStartedAt < LONGEST_PAGE_LOAD_MS
+        return !loading && now - maxOf(pageStartedAt, pageFinishedAt) >= AFTER_PAGE_MS
+    }
+
+    /**
      * What one answer means for the list: a 304 keeps the file, a 200 brings
      * a new text, and anything else (or a 200 without a body) is retried next
      * time. Each list is decided alone.
@@ -358,8 +407,19 @@ object ContentBlocking {
     @Volatile
     private var consentScript: String? = null
 
+    /** When the app last came to the front, and a page last started and finished loading, on the uptime clock. */
+    @Volatile
+    private var activeSince = 0L
+
+    @Volatile
+    private var pageStartedAt = 0L
+
+    @Volatile
+    private var pageFinishedAt = 0L
+
     fun start(context: Context) {
         val app = context.applicationContext
+        activeSince = SystemClock.elapsedRealtime()
         val store = ContentBlockingStore(app).also { store = it }
         _settings.value = store.load()
         scope.launch {
@@ -414,6 +474,16 @@ object ContentBlocking {
         }.getOrNull()?.also { consentScript = it }
     }
 
+    /** A page in the browser started loading: list updates wait for it. */
+    fun pageLoadStarted() {
+        pageStartedAt = SystemClock.elapsedRealtime()
+    }
+
+    /** A page in the browser finished loading. */
+    fun pageLoadFinished() {
+        pageFinishedAt = SystemClock.elapsedRealtime()
+    }
+
     /** An app left open for days still updates: checked each time it comes back. */
     private fun observeForeground(context: Context) {
         val application = context as? Application ?: return
@@ -421,6 +491,7 @@ object ContentBlocking {
         observingForeground = true
         application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             override fun onActivityResumed(activity: Activity) {
+                activeSince = SystemClock.elapsedRealtime()
                 scope.launch { store?.let { updateIfDue(application, it) } }
             }
 
@@ -436,7 +507,8 @@ object ContentBlocking {
     /**
      * Downloads what changed, at most once a day per list, and reloads the
      * lists. The lists in use stay in place until a new copy parsed and its
-     * file was written.
+     * file was written. Nothing starts while the reader is opening a page:
+     * each download and the reload wait until the browser is quiet.
      */
     private suspend fun updateIfDue(context: Context, store: ContentBlockingStore) {
         // Nothing to keep current while both list switches are off.
@@ -449,7 +521,10 @@ object ContentBlocking {
             // one checked a minute ago waits for tomorrow.
             val due = FilterList.all.filter { FilterListUpdates.isDue(store.listState(it.id).checkedAt, now) }
             if (due.isEmpty()) return
-            if (downloadDue(context, store, due, now)) loadLists(context)
+            if (downloadDue(context, store, due)) {
+                awaitQuiet()
+                loadLists(context)
+            }
         } finally {
             updateMutex.unlock()
         }
@@ -459,18 +534,21 @@ object ContentBlocking {
      * One conditional request per due list. A good download replaces that
      * list's own file only, so one list that fails doesn't touch the others.
      * The check time moves only when a server answered, so a failure is
-     * retried next time.
+     * retried next time. On a metered connection a list waits until it is a
+     * week old, without being read.
      */
-    private fun downloadDue(
+    private suspend fun downloadDue(
         context: Context,
         store: ContentBlockingStore,
         lists: List<FilterList>,
-        now: Long,
     ): Boolean {
         var changed = false
         for (list in lists) {
-            val target = downloadedFile(context, list)
+            awaitQuiet()
+            val now = System.currentTimeMillis()
             val state = store.listState(list.id)
+            if (!FilterListUpdates.mayDownload(state.checkedAt, now, isMetered(context))) continue
+            val target = downloadedFile(context, list)
             // Validators only count while the file they describe is usable: a
             // cache that is missing or rejected is asked for in full, so a 200
             // can repair it.
@@ -493,6 +571,17 @@ object ContentBlocking {
         }
         return changed
     }
+
+    /** Returns once no page is loading and the app has been in front a while. */
+    private suspend fun awaitQuiet() {
+        while (!FilterListUpdates.isQuiet(SystemClock.elapsedRealtime(), activeSince, pageStartedAt, pageFinishedAt)) {
+            delay(QUIET_POLL_MS)
+        }
+    }
+
+    /** Unknown counts as unmetered: the download then simply fails offline. */
+    private fun isMetered(context: Context): Boolean =
+        context.getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered ?: false
 
     /** False when a newer load started meanwhile and this one published nothing. */
     private fun loadLists(context: Context): Boolean {
@@ -639,6 +728,9 @@ object ContentBlocking {
 
     /** Long enough for the lists to load on a slow phone, short enough that a stuck read can't hang a page. */
     private const val LAUNCH_LOAD_WAIT_SECONDS = 5L
+
+    /** How often a waiting update looks again whether the browser is quiet. */
+    private const val QUIET_POLL_MS = 5_000L
     private const val TAG = "ContentBlocking"
 }
 

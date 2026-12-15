@@ -514,6 +514,8 @@ internal fun MiniBrowserWebView(
                         super.onPageStarted(view, url, favicon)
                         // Its server redirects are part of reaching this page.
                         navigationInFlight = true
+                        // Ad and tracker list updates wait while pages load.
+                        ContentBlocking.pageLoadStarted()
                         // A new document has not finished, and cannot be a route.
                         documentFinished = false
                         // It is not in the page yet either: until it commits, the
@@ -569,6 +571,7 @@ internal fun MiniBrowserWebView(
                         // new document, so the settling time is not restarted.
                         if (navigationInFlight) pageFinishedAt = SystemClock.uptimeMillis()
                         navigationInFlight = false
+                        ContentBlocking.pageLoadFinished()
                         // However the load ended, the pull's indicator is done.
                         page.finishRefresh()
                         // Whatever the document-start script did, the finished
