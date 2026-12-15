@@ -188,6 +188,26 @@ struct SpacesBrowserView: View {
                 .onChange(of: travel, initial: true) { _, travel in drawer.travel = travel }
         }
         .onChange(of: reduceMotion, initial: true) { _, reduce in drawer.reduceMotion = reduce }
+        // Read here, outside the geometry reader: read only inside it, the
+        // phase is no dependency of this body, and the handler stayed silent
+        // for a whole process whenever nothing else rebuilt the screen.
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                // The app may be ended in the background, with the browser up.
+                openPages.saveStayingPages()
+                model.sceneEnteredBackground()
+            }
+            // Returning to the foreground (e.g. after sharing via the share
+            // extension) refreshes what's on screen against the server. The
+            // launch choice is for a cold start only, so it stays spent.
+            guard phase == .active else { return }
+            openPages.closeExpired()
+            openSearchAfterReturn()
+            Task { await model.sceneBecameActive() }
+            // Other devices' tabs arrive the same way: the app asks whenever
+            // it comes back, and what it finds opens in the browser.
+            Task { await receiveSendTabs() }
+        }
         .onAppear {
             // Not in `init`: writing the shared store while the view is
             // being built feeds back into the same update.
@@ -659,23 +679,6 @@ struct SpacesBrowserView: View {
                 pendingStaleReload = false
                 Task { await model.reload() }
             }
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .background {
-                // The app may be ended in the background, with the browser up.
-                openPages.saveStayingPages()
-                model.sceneEnteredBackground()
-            }
-            // Returning to the foreground (e.g. after sharing via the share
-            // extension) refreshes what's on screen against the server. The
-            // launch choice is for a cold start only, so it stays spent.
-            guard phase == .active else { return }
-            openPages.closeExpired()
-            openSearchAfterReturn()
-            Task { await model.sceneBecameActive() }
-            // Other devices' tabs arrive the same way: the app asks whenever
-            // it comes back, and what it finds opens in the browser.
-            Task { await receiveSendTabs() }
         }
         .onChange(of: model.launchPending) { _, pending in
             guard let pending, !isCovered else { return }
