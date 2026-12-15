@@ -681,6 +681,10 @@ final class MiniBrowserModel {
     @ObservationIgnored private var driver: MiniBrowserWebDriver?
     /// The open pages this page belongs to; nil outside the browser.
     @ObservationIgnored weak var host: MiniBrowserPageHost?
+    /// Whether the web view has committed a document, so it has something of
+    /// its own to show. A new or woken web view has not: WebKit holds back its
+    /// picture until the first document paints, however long the network takes.
+    @ObservationIgnored private(set) var hasShownDocument = false
 
     // MARK: Address field
     var addressText: String = ""
@@ -1016,6 +1020,7 @@ final class MiniBrowserModel {
     func adopt(_ webView: WKWebView, driver: MiniBrowserWebDriver) {
         self.webView = webView
         self.driver = driver
+        hasShownDocument = false
         translationScript.webView = webView
         applyWebpagePreferences()
         applyForceDarkStyle()
@@ -2318,6 +2323,7 @@ final class MiniBrowserModel {
     /// exception loaded keeps saying its connection is not secure; the next
     /// document's commit says otherwise for itself.
     func pageDidCommit(loadedUnderCertificateException: Bool) {
+        hasShownDocument = true
         self.loadedUnderCertificateException = loadedUnderCertificateException
         upgradedLoad = nil
         clearPageError()

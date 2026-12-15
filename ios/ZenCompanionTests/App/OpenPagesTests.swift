@@ -659,6 +659,54 @@ final class OpenPagesTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(500))
     }
 
+    // MARK: - Pictures
+
+    /// WebKit holds a picture back until the page's process draws. A page
+    /// stuck loading on a slow network held it for 21 s, and closing the
+    /// browser waited for it: past the limit the picture is given up on.
+    func testAPictureThatNeverComesIsGivenUpOn() async {
+        let start = ContinuousClock.now
+        let picture: UIImage? = await OpenPagesStore.answer(within: .milliseconds(100)) { _ in }
+        XCTAssertNil(picture)
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(2), "Nothing waits on it past the limit")
+    }
+
+    func testAPictureInTimeIsKept() async {
+        let image = UIImage()
+        let picture: UIImage? = await OpenPagesStore.answer(within: .seconds(5)) { answer in answer(image) }
+        XCTAssertTrue(picture === image)
+    }
+
+    /// A picture that comes after the limit is dropped: the card keeps the one
+    /// it has, and the wait that already ended is not ended twice.
+    func testAPictureThatComesLateIsDropped() async throws {
+        let late = UIImage()
+        let picture: UIImage? = await OpenPagesStore.answer(within: .milliseconds(50)) { answer in
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(300))
+                answer(late)
+            }
+        }
+        XCTAssertNil(picture)
+        // The late answer lands with nothing waiting for it.
+        try await Task.sleep(for: .milliseconds(400))
+    }
+
+    /// A web view that has not committed a document has nothing to picture,
+    /// and WebKit would hold the picture back until it does.
+    func testAPageIsPicturedOnlyOnceItsWebViewShowsADocument() {
+        let model = MiniBrowserModel(initialURL: a, preferences: FakePreferences())
+        model.wake()
+        XCTAssertFalse(model.hasShownDocument)
+
+        model.pageDidCommit(loadedUnderCertificateException: false)
+        XCTAssertTrue(model.hasShownDocument)
+
+        model.sleep()
+        model.wake()
+        XCTAssertFalse(model.hasShownDocument, "A woken page starts over in a new web view")
+    }
+
     // MARK: - Saving while the browser stays up
 
     func testSavingStayingPagesKeepsThePageOnScreenAndSavesIt() {

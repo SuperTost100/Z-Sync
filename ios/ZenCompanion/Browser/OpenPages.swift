@@ -955,9 +955,15 @@ final class OpenPagesStore: MiniBrowserPageHost {
     /// bar and menus never end up in it, and it has to be on screen. The page
     /// keeps a small copy; the full picture comes back for the zoom into the
     /// overview and is not held on to.
+    ///
+    /// Nobody waits on a picture for long: one WebKit has not handed over
+    /// within `shotLimit` is skipped, and the card keeps the picture it has.
+    /// WebKit hands it over only once the page's process draws, which a page
+    /// still loading on a slow network may not do for many seconds.
     @discardableResult
     func capture(_ page: OpenPage) async -> UIImage? {
-        guard let webView = page.model.webView, webView.window != nil,
+        // Nothing of its own painted yet: the card keeps what it shows.
+        guard page.model.hasShownDocument, let webView = page.model.webView, webView.window != nil,
               webView.bounds.width > 0, webView.bounds.height > 0 else { return nil }
         // A web view that runs on under the status bar pictures the page
         // from where it starts, as the card shows it.
@@ -968,7 +974,10 @@ final class OpenPagesStore: MiniBrowserPageHost {
                 x: 0, y: top, width: webView.bounds.width, height: webView.bounds.height - top
             )
         }
-        guard let image = try? await webView.takeSnapshot(configuration: configuration) else { return nil }
+        let picture = await Self.answer(within: Self.shotLimit) { answer in
+            webView.takeSnapshot(with: configuration) { image, _ in answer(image) }
+        }
+        guard let image = picture else { return nil }
         let small = Self.shrunk(image)
         page.shot = small
         page.shotStored = false
@@ -1038,6 +1047,33 @@ final class OpenPagesStore: MiniBrowserPageHost {
     }
 
     private static let shotWidth = 240.0
+
+    /// How long a picture may take. A page that paints hands one over in well
+    /// under this, even at the end of a swipe back (up to 0.4 s on an
+    /// iPhone 16 Plus); one stuck loading took 21 s.
+    static let shotLimit: Duration = .milliseconds(500)
+
+    /// Starts `ask` and returns what it answers, or nil once `limit` has
+    /// passed. A later answer is dropped.
+    static func answer<Value>(
+        within limit: Duration,
+        _ ask: (@escaping (Value?) -> Void) -> Void
+    ) async -> Value? {
+        await withCheckedContinuation { continuation in
+            var answered = false
+            let reply: (Value?) -> Void = { value in
+                // Both the answer and the clock come back on the main thread.
+                guard !answered else { return }
+                answered = true
+                continuation.resume(returning: value)
+            }
+            ask(reply)
+            Task { @MainActor in
+                try? await Task.sleep(for: limit)
+                reply(nil)
+            }
+        }
+    }
 
     private func writeShot(_ image: UIImage, of page: OpenPage) {
         guard let data = image.jpegData(compressionQuality: 0.72) else { return }
