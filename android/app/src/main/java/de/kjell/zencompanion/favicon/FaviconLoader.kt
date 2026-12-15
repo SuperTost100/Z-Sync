@@ -2,6 +2,8 @@ package de.kjell.zencompanion.favicon
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.LruCache
 import de.kjell.zencompanion.sync.ZenSpaces
 import de.kjell.zencompanion.util.PageTitle
@@ -14,14 +16,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.IOException
+import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import javax.net.ssl.SSLException
 import org.json.JSONObject
 
 /**
@@ -34,11 +40,14 @@ object FaviconLoader {
     private const val DISK_DIR = "zen-favicons"
     private const val TIMEOUT_MS = 12_000
     private const val DOCUMENT_TIMEOUT_MS = 5_000
+    /** A host on the network the phone is on answers at once; one that is not there never does. */
+    private const val PRIVATE_TIMEOUT_MS = 3_000
     private const val DOCUMENT_BYTES = 65_536
     private const val MAX_REDIRECTS = 4
     private const val MAX_CONCURRENT = 6
     private const val MAX_FAVICON_BYTES = 512 * 1024
     private const val INDEX_FILE = "index.json"
+    private const val UNREACHABLE_FILE = "unreachable.json"
     /** Bytes of cached icon files kept on disk; older files are evicted past this. */
     private const val DISK_MAX_BYTES = 40L * 1024 * 1024
     /** Cached icons older than this are ignored and re-fetched (site favicons change). */
@@ -59,11 +68,22 @@ object FaviconLoader {
     @Volatile
     private var diskDir: File? = null
 
+    /**
+     * Private and local hosts that did not answer. Off the home network or the
+     * tailnet they never do, and each lookup used to wait out the full timeout
+     * again on every launch and every return to the app.
+     */
+    @Volatile
+    private var unreachable = UnreachableHosts(null) { null }
+
     fun initialize(context: Context) {
         if (diskDir == null) {
             synchronized(this) {
                 if (diskDir == null) {
-                    diskDir = File(context.cacheDir, DISK_DIR).apply { mkdirs() }
+                    val dir = File(context.cacheDir, DISK_DIR).apply { mkdirs() }
+                    val connectivity = context.applicationContext.getSystemService(ConnectivityManager::class.java)
+                    unreachable = UnreachableHosts(File(dir, UNREACHABLE_FILE)) { networkKind(connectivity) }
+                    diskDir = dir
                 }
             }
         }
@@ -77,6 +97,7 @@ object FaviconLoader {
             resolved.clear()
             indexLoaded = true
             diskDir?.listFiles()?.forEach { it.delete() }
+            unreachable.clear()
         }
     }
 
@@ -291,6 +312,9 @@ object FaviconLoader {
 
     /** First 64KB only. Icon links are in `<head>`; synced tabs are not opened. */
     private fun fetchDocument(page: java.net.URI): Document? {
+        val privateHost = privateHost(page.host)
+        if (privateHost != null && unreachable.contains(privateHost)) return null
+        val timeout = if (privateHost != null) PRIVATE_TIMEOUT_MS else DOCUMENT_TIMEOUT_MS
         var current = page.toString()
         repeat(MAX_REDIRECTS + 1) {
             val uri = runCatching { java.net.URI(current) }.getOrNull() ?: return null
@@ -300,8 +324,8 @@ object FaviconLoader {
                 ?: return null
             try {
                 connection.instanceFollowRedirects = false
-                connection.connectTimeout = DOCUMENT_TIMEOUT_MS
-                connection.readTimeout = DOCUMENT_TIMEOUT_MS
+                connection.connectTimeout = timeout
+                connection.readTimeout = timeout
                 connection.setRequestProperty("User-Agent", USER_AGENT)
                 connection.setRequestProperty("Accept", "text/html,application/xhtml+xml")
                 val code = connection.responseCode
@@ -328,7 +352,8 @@ object FaviconLoader {
                 val html = PageTitle.htmlString(bytes, connection.contentType)
                 val finalURL = runCatching { java.net.URI(current) }.getOrNull() ?: page
                 return Document(html, finalURL)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                if (privateHost != null && isUnreachable(e)) unreachable.remember(privateHost)
                 return null
             } finally {
                 connection.disconnect()
@@ -384,7 +409,9 @@ object FaviconLoader {
 
     /** Keeps the icon cache under [DISK_MAX_BYTES], dropping the oldest files first. */
     private fun trimDiskCache(dir: File) {
-        val files = dir.listFiles { f -> f.isFile && f.name != INDEX_FILE && !f.name.endsWith(".tmp") } ?: return
+        val files = dir.listFiles { f ->
+            f.isFile && f.name != INDEX_FILE && f.name != UNREACHABLE_FILE && !f.name.endsWith(".tmp")
+        } ?: return
         var total = files.sumOf { it.length() }
         if (total <= DISK_MAX_BYTES) return
         for (f in files.sortedBy { it.lastModified() }) {
@@ -398,10 +425,13 @@ object FaviconLoader {
     private fun downloadBytes(urlString: String): ByteArray? {
         val url = runCatching { URL(urlString) }.getOrNull() ?: return null
         if (url.protocol != "https" && url.protocol != "http") return null
+        val privateHost = privateHost(url.host)
+        if (privateHost != null && unreachable.contains(privateHost)) return null
+        val timeout = if (privateHost != null) PRIVATE_TIMEOUT_MS else TIMEOUT_MS
         return try {
             val connection = url.openConnection() as HttpURLConnection
-            connection.connectTimeout = TIMEOUT_MS
-            connection.readTimeout = TIMEOUT_MS
+            connection.connectTimeout = timeout
+            connection.readTimeout = timeout
             connection.instanceFollowRedirects = true
             connection.setRequestProperty("User-Agent", USER_AGENT)
             try {
@@ -422,12 +452,15 @@ object FaviconLoader {
             } finally {
                 connection.disconnect()
             }
-        } catch (_: IOException) {
-            null
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (privateHost != null && isUnreachable(e)) unreachable.remember(privateHost)
             null
         }
     }
+
+    /** [host] in lower case when it is a private or local one, else null. */
+    private fun privateHost(host: String?): String? =
+        host?.lowercase()?.takeIf { it.isNotEmpty() && isPrivateHost(it) }
 
     private fun diskKey(url: String): String =
         MessageDigest.getInstance("MD5").digest(url.toByteArray(Charsets.UTF_8))
@@ -484,7 +517,7 @@ object FaviconLoader {
 }
 
 /**
- * Loopback, RFC1918/LAN, `.local`/`.internal` and single-label hosts: keep off Google.
+ * Loopback, RFC1918/LAN, tailnet, `.local`/`.internal` and single-label hosts: keep off Google.
  *
  * Top-level (not a [FaviconLoader] member) so the decision table stays under test without
  * starting the loader. A fully-qualified name can carry the root dot ("printer.local."),
@@ -506,7 +539,99 @@ internal fun isPrivateHost(host: String): Boolean {
     }
     if (h.contains(':')) return true // IPv6 literal
     // Non-public suffixes / single-label hostnames.
-    val suffixes = listOf(".local", ".internal", ".lan", ".home", ".home.arpa", ".localhost")
+    // `.ts.net`: a Tailscale tailnet name, only reachable on that tailnet.
+    val suffixes = listOf(".local", ".internal", ".lan", ".home", ".home.arpa", ".localhost", ".ts.net")
     if (suffixes.any { h.endsWith(it) }) return true
     return !h.contains('.') // single-label intranet name
+}
+
+/**
+ * Private and local hosts that did not answer an icon request, so the next
+ * launch does not wait on them again. A host is left alone for [TTL_MS] on the
+ * network it failed on; on another network (home Wi-Fi after mobile data, or
+ * with a VPN such as Tailscale switched on) it is asked again. Kept in [file],
+ * because most launches start a new process. [network] is null while the
+ * network is not known, and then nothing is remembered.
+ */
+internal class UnreachableHosts(
+    private val file: File?,
+    private val now: () -> Long = System::currentTimeMillis,
+    private val network: () -> String?,
+) {
+    /** "network|host" → when it failed; read from [file] on first use. */
+    private var failed: MutableMap<String, Long>? = null
+
+    fun contains(host: String): Boolean {
+        val network = network() ?: return false
+        synchronized(this) {
+            val at = loaded()["$network|$host"] ?: return false
+            return now() - at < TTL_MS
+        }
+    }
+
+    fun remember(host: String) {
+        // Not knowing the network, the miss cannot be told apart from being offline.
+        val network = network() ?: return
+        synchronized(this) {
+            val at = now()
+            val entries = loaded()
+            entries.values.removeAll { at - it >= TTL_MS }
+            entries["$network|$host"] = at
+            val file = file ?: return
+            runCatching {
+                val json = JSONObject()
+                for ((key, value) in entries) json.put(key, value)
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(json.toString())
+                if (!tmp.moveOver(file)) file.writeText(json.toString())
+            }
+        }
+    }
+
+    fun clear() {
+        synchronized(this) {
+            failed = mutableMapOf()
+            file?.delete()
+        }
+    }
+
+    private fun loaded(): MutableMap<String, Long> {
+        failed?.let { return it }
+        val entries = mutableMapOf<String, Long>()
+        val parsed = file?.takeIf { it.exists() }?.let { runCatching { JSONObject(it.readText()) }.getOrNull() }
+        parsed?.keys()?.forEach { key -> parsed.optLong(key).takeIf { it > 0 }?.let { entries[key] = it } }
+        failed = entries
+        return entries
+    }
+
+    companion object {
+        /** Shorter than any cache of a real answer: the host may be back soon. */
+        const val TTL_MS = 60L * 60 * 1000
+    }
+}
+
+/**
+ * The host could not be reached: no answer in time, no such name, no route, a
+ * refused connection, or a certificate the phone does not trust. Anything else
+ * (a dropped connection, a bad answer) says nothing about the host. Offline,
+ * the network is not known and nothing is remembered.
+ */
+internal fun isUnreachable(e: Exception): Boolean =
+    e is SocketTimeoutException || e is UnknownHostException || e is ConnectException ||
+        e is NoRouteToHostException || e is SSLException
+
+/**
+ * The kinds of network the phone is on now, such as "cellular" or "vpn,wifi";
+ * null while offline.
+ */
+private fun networkKind(connectivity: ConnectivityManager?): String? {
+    val manager = connectivity ?: return null
+    val capabilities = runCatching { manager.getNetworkCapabilities(manager.activeNetwork) }.getOrNull() ?: return null
+    val kinds = listOf(
+        NetworkCapabilities.TRANSPORT_CELLULAR to "cellular",
+        NetworkCapabilities.TRANSPORT_ETHERNET to "ethernet",
+        NetworkCapabilities.TRANSPORT_VPN to "vpn",
+        NetworkCapabilities.TRANSPORT_WIFI to "wifi",
+    ).filter { capabilities.hasTransport(it.first) }.map { it.second }
+    return kinds.joinToString(",").ifEmpty { "other" }
 }

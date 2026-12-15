@@ -5,14 +5,18 @@ import android.graphics.BitmapFactory
 import de.kjell.zencompanion.favicon.FaviconDecoder
 import de.kjell.zencompanion.favicon.FaviconDiscovery
 import de.kjell.zencompanion.favicon.FaviconResolver
+import de.kjell.zencompanion.favicon.UnreachableHosts
 import de.kjell.zencompanion.favicon.isPrivateHost
+import de.kjell.zencompanion.favicon.isUnreachable
 import de.kjell.zencompanion.sync.ZenSpaces
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 /** Ports of FaviconTests.swift from ZenCompanionTests. */
 class FaviconResolverTests {
@@ -368,5 +372,86 @@ class FaviconDecoderTests {
             chunk("IHDR", ihdr.toByteArray()) +
             chunk("IDAT", idat) +
             chunk("IEND", ByteArray(0))
+    }
+}
+
+class FaviconUnreachableHostTests {
+    @get:Rule
+    val temporary = TemporaryFolder()
+
+    private var clock = 1_000_000L
+    private var network: String? = "cellular"
+
+    private fun hosts(file: java.io.File) = UnreachableHosts(file, { clock }) { network }
+
+    /** A tailnet name is only reachable on that tailnet: Google's service cannot see it. */
+    @Test
+    fun tailnetNamesArePrivate() {
+        assertTrue(isPrivateHost("devbox.taild168f5.ts.net"))
+        assertTrue(isPrivateHost("100.82.235.102"))
+        assertFalse(isPrivateHost("tailscale.com"))
+    }
+
+    /**
+     * Off the home network a LAN or tailnet host never answers. It used to be
+     * asked again, and waited out, at every launch.
+     */
+    @Test
+    fun aHostThatDidNotAnswerIsLeftAloneAcrossLaunches() {
+        val file = temporary.newFile("unreachable.json")
+        hosts(file).remember("192.168.188.50")
+
+        val nextLaunch = hosts(file)
+        assertTrue(nextLaunch.contains("192.168.188.50"))
+        assertFalse(nextLaunch.contains("devbox.taild168f5.ts.net"))
+    }
+
+    @Test
+    fun itIsAskedAgainAfterAnHour() {
+        val memory = hosts(temporary.newFile("unreachable.json"))
+        memory.remember("192.168.188.50")
+        clock += UnreachableHosts.TTL_MS - 1
+        assertTrue(memory.contains("192.168.188.50"))
+        clock += 1
+        assertFalse(memory.contains("192.168.188.50"))
+    }
+
+    /** Home Wi-Fi, or the VPN switched on, may reach the host. */
+    @Test
+    fun anotherNetworkAsksAgain() {
+        val memory = hosts(temporary.newFile("unreachable.json"))
+        memory.remember("devbox.taild168f5.ts.net")
+        network = "vpn,wifi"
+        assertFalse(memory.contains("devbox.taild168f5.ts.net"))
+        network = "cellular"
+        assertTrue(memory.contains("devbox.taild168f5.ts.net"))
+    }
+
+    /** Offline, a miss cannot be told apart from the host being away. */
+    @Test
+    fun anUnknownNetworkRemembersNothing() {
+        val memory = hosts(temporary.newFile("unreachable.json"))
+        network = null
+        memory.remember("192.168.188.50")
+        network = "cellular"
+        assertFalse(memory.contains("192.168.188.50"))
+    }
+
+    @Test
+    fun signOutForgetsEverything() {
+        val file = temporary.newFile("unreachable.json")
+        hosts(file).remember("192.168.188.50")
+        hosts(file).clear()
+        assertFalse(hosts(file).contains("192.168.188.50"))
+    }
+
+    @Test
+    fun onlyAnUnreachableHostCounts() {
+        assertTrue(isUnreachable(java.net.SocketTimeoutException()))
+        assertTrue(isUnreachable(java.net.UnknownHostException()))
+        assertTrue(isUnreachable(java.net.ConnectException()))
+        assertTrue(isUnreachable(javax.net.ssl.SSLHandshakeException("untrusted")))
+        assertFalse(isUnreachable(java.io.IOException("connection reset")))
+        assertFalse(isUnreachable(IllegalStateException()))
     }
 }
