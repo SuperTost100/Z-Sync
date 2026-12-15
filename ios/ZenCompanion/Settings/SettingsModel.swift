@@ -133,6 +133,121 @@ enum LaunchDestination: String, CaseIterable, Identifiable, Equatable {
     }
 }
 
+/// "New search after": once the app was away this long, coming back opens a
+/// new page with its search, as the dock's plus does, instead of what was on
+/// screen or what "Open app to" says. `.never` by default, which changes
+/// nothing.
+enum NewSearchAfter: String, CaseIterable, Identifiable, Equatable {
+    case never
+    case fiveMinutes = "5_minutes"
+    case oneHour = "1_hour"
+    case always
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .never: return String(localized: "settings.new_search_after.never")
+        case .fiveMinutes: return String(localized: "settings.new_search_after.five_minutes")
+        case .oneHour: return String(localized: "settings.new_search_after.one_hour")
+        case .always: return String(localized: "settings.new_search_after.always")
+        }
+    }
+
+    /// The line under the row, for the choice it shows.
+    var caption: LocalizedStringResource {
+        switch self {
+        case .never: return "settings.new_search_after.never.caption"
+        case .fiveMinutes: return "settings.new_search_after.five_minutes.caption"
+        case .oneHour: return "settings.new_search_after.one_hour.caption"
+        case .always: return "settings.new_search_after.always.caption"
+        }
+    }
+
+    /// How long the app must have been away; nil for `.never` and `.always`.
+    var threshold: TimeInterval? {
+        switch self {
+        case .fiveMinutes: return 5 * 60
+        case .oneHour: return 60 * 60
+        case .never, .always: return nil
+        }
+    }
+
+    /// Standard defaults; a missing or unknown value reads as `.never`.
+    @MainActor
+    static func stored(in preferences: PreferencesStoring) -> NewSearchAfter {
+        preferences.string(PreferenceKeys.newSearchAfter, scope: .standard)
+            .flatMap(NewSearchAfter.init(rawValue:)) ?? .never
+    }
+
+    @MainActor
+    func store(in preferences: PreferencesStoring) {
+        preferences.setString(rawValue, PreferenceKeys.newSearchAfter, scope: .standard)
+    }
+
+    /// When the app last went to the background. Kept on disk, so a cold
+    /// start after the system ended the app knows how long it was away.
+    @MainActor
+    static func noteLeft(at date: Date, in preferences: PreferencesStoring) {
+        preferences.setString(String(date.timeIntervalSince1970), PreferenceKeys.leftAppAt, scope: .standard)
+    }
+
+    /// The time since the app last went to the background; nil when it never
+    /// did, as on the first start.
+    @MainActor
+    static func timeAway(in preferences: PreferencesStoring, now: Date) -> TimeInterval? {
+        guard let raw = preferences.string(PreferenceKeys.leftAppAt, scope: .standard),
+              let left = TimeInterval(raw) else { return nil }
+        return now.timeIntervalSince1970 - left
+    }
+
+    /// Whether the app, coming back, opens a new search.
+    ///
+    /// - Parameters:
+    ///   - away: how long the app was in the background. Nil when unknown;
+    ///     below zero when the clock was moved back while it was away, which
+    ///     counts as not long enough.
+    ///   - coldStartOpens: what "Open app to" opens on a cold start; nil on a
+    ///     return to an app that kept running.
+    ///   - blockers: what is on screen or brought the app back. Any of them
+    ///     leaves the screen as it is.
+    static func opensSearch(
+        after setting: NewSearchAfter,
+        away: TimeInterval?,
+        coldStartOpens: LaunchDestination?,
+        blockers: Set<NewSearchBlocker>
+    ) -> Bool {
+        guard setting != .never, blockers.isEmpty else { return false }
+        // The launch opens a new search of its own: one is enough.
+        if coldStartOpens == .search { return false }
+        guard let threshold = setting.threshold else { return true }
+        guard let away, away >= 0 else { return false }
+        return away > threshold
+    }
+}
+
+/// What keeps "New search after" from opening a new search on a return.
+enum NewSearchBlocker: CaseIterable {
+    /// A link, a shortcut or a sent tab brought the app back with a page.
+    case openedForPage
+    /// Sound or video plays, also in Picture in Picture, or a video is full
+    /// screen.
+    case media
+    /// A sheet is up (Settings, the sign-in, a share sheet), or a preview
+    /// card floats over the spaces.
+    case sheet
+    /// The page asks something: a site's dialog, a permission, a download.
+    case dialog
+    case findBar
+    case reader
+    /// The private page on screen is locked.
+    case privateLock
+    /// The onboarding is up.
+    case onboarding
+    /// The page on screen is already an empty new page with its search.
+    case searchOpen
+}
+
 /// Preferences state owner for `SettingsSheet`: persistence for the browsing,
 /// layout and sync choices plus the sign-out intent. The view keeps only
 /// presentation state (confirmation dialog visibility).
@@ -221,6 +336,16 @@ final class SettingsModel {
         didSet {
             guard launchDestination != oldValue else { return }
             launchDestination.store(in: preferences)
+        }
+    }
+
+    /// Once the app was away this long, coming back opens a new search.
+    /// `.never` by default; read by `BrowserModel` on a cold start and by the
+    /// home screen on every return.
+    var newSearchAfter: NewSearchAfter {
+        didSet {
+            guard newSearchAfter != oldValue else { return }
+            newSearchAfter.store(in: preferences)
         }
     }
 
@@ -362,6 +487,7 @@ final class SettingsModel {
             : preferences.bool(BookmarksSaving.zenToolbarOnlyKey, scope: .standard)
         self.peekSpaceTabs = preferences.bool(PreferenceKeys.peekSpaceTabs, scope: .standard)
         self.launchDestination = LaunchDestination.stored(in: preferences)
+        self.newSearchAfter = NewSearchAfter.stored(in: preferences)
         self.askBeforeOpeningApps = preferences.bool(PreferenceKeys.askBeforeOpeningApps, scope: .standard)
         self.httpsOnly = preferences.bool(PreferenceKeys.httpsOnly, scope: .standard)
         self.keptPageLifetime = KeptPageLifetime.stored(in: preferences)

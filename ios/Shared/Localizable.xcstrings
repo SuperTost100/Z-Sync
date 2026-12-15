@@ -3422,6 +3422,96 @@
         }
       }
     },
+    "settings.new_search_after": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New search after"
+          }
+        }
+      }
+    },
+    "settings.new_search_after.always": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always"
+          }
+        }
+      }
+    },
+    "settings.new_search_after.always.caption": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every return to the app opens a new search."
+          }
+        }
+      }
+    },
+    "settings.new_search_after.five_minutes": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "5 minutes away"
+          }
+        }
+      }
+    },
+    "settings.new_search_after.five_minutes.caption": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "After more than 5 minutes away the app opens a new search. Before that it opens what Open app to says."
+          }
+        }
+      }
+    },
+    "settings.new_search_after.never": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Never"
+          }
+        }
+      }
+    },
+    "settings.new_search_after.never.caption": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A cold start always opens what Open app to says."
+          }
+        }
+      }
+    },
+    "settings.new_search_after.one_hour": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1 hour away"
+          }
+        }
+      }
+    },
+    "settings.new_search_after.one_hour.caption": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "After more than 1 hour away the app opens a new search. Before that it opens what Open app to says."
+          }
+        }
+      }
+    },
     "settings.save_kind": {
       "localizations": {
         "en": {

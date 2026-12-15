@@ -664,12 +664,14 @@ struct SpacesBrowserView: View {
             if phase == .background {
                 // The app may be ended in the background, with the browser up.
                 openPages.saveStayingPages()
+                model.sceneEnteredBackground()
             }
             // Returning to the foreground (e.g. after sharing via the share
             // extension) refreshes what's on screen against the server. The
             // launch choice is for a cold start only, so it stays spent.
             guard phase == .active else { return }
             openPages.closeExpired()
+            openSearchAfterReturn()
             Task { await model.sceneBecameActive() }
             // Other devices' tabs arrive the same way: the app asks whenever
             // it comes back, and what it finds opens in the browser.
@@ -728,6 +730,7 @@ struct SpacesBrowserView: View {
         prepareOpenPages()
         let opened = await SendTabInbox.shared.receive(pages: openPages, provider: SendTabProviders.current())
         guard opened > 0, openPages.active != nil else { return }
+        model.skipNewSearchAfterReturn()
         // A sheet would cover the page, like every other way into the browser.
         if activeSheet != nil { activeSheet = nil }
         drawer.showRequestedPage()
@@ -854,10 +857,65 @@ struct SpacesBrowserView: View {
         }
     }
 
+    /// "New search after": back after long enough, a new page opens with its
+    /// search, the way the launch's new search does. The page that was on
+    /// screen stays in its tab.
+    private func openSearchAfterReturn() {
+        let setting = NewSearchAfter.stored(in: AppServices.preferences)
+        guard setting != .never else {
+            model.skipNewSearchAfterReturn()
+            return
+        }
+        Task { @MainActor in
+            // Looked at after a turn: a link that brought the app back has
+            // arrived by then.
+            let blockers = await returnBlockers()
+            guard let away = model.takeTimeAway(),
+                  NewSearchAfter.opensSearch(after: setting, away: away, coldStartOpens: nil, blockers: blockers)
+            else { return }
+            openNewTab(animated: false)
+        }
+    }
+
+    /// What is on screen, or came with the return, that a new search must not
+    /// cover.
+    private func returnBlockers() async -> Set<NewSearchBlocker> {
+        var blockers = Set<NewSearchBlocker>()
+        if incomingLink != nil { blockers.insert(.openedForPage) }
+        if isCovered { blockers.insert(.onboarding) }
+        // Settings and the other sheets here, and whatever is presented over
+        // the app: the sign-in, a share sheet, the browser's own sheets.
+        if activeSheet != nil || openPages.peek != nil
+            || BrowserDownloads.topViewController()?.presentingViewController != nil {
+            blockers.insert(.sheet)
+        }
+        if let page = openPages.active?.model {
+            if !page.dialogs.isEmpty { blockers.insert(.dialog) }
+            if page.findBarShown { blockers.insert(.findBar) }
+            if page.readerArticle != nil || page.readerLoading { blockers.insert(.reader) }
+            if PrivateTabLock.shared.isLocked(page: page.privateLockID) { blockers.insert(.privateLock) }
+            if page.opensWithSearch { blockers.insert(.searchOpen) }
+        }
+        // shortcut: a video paused in Picture in Picture reads as paused, not
+        // playing, so a new search can open behind its window. Upgrade if
+        // WebKit tells Picture in Picture apart.
+        for page in openPages.pages {
+            guard let webView = page.model.webView else { continue }
+            var busy = webView.fullscreenState != .notInFullscreen
+            if !busy { busy = await webView.requestMediaPlaybackState() == .playing }
+            if busy {
+                blockers.insert(.media)
+                break
+            }
+        }
+        return blockers
+    }
+
     /// Opens the link another app handed over, exactly once.
     private func takeIncomingLink() {
         guard !isCovered, let url = incomingLink else { return }
         onConsumeIncomingLink()
+        model.skipNewSearchAfterReturn()
         presentBrowser(url: url, title: nil)
     }
 

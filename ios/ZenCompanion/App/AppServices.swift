@@ -33,6 +33,10 @@ enum PreferenceKeys {
     /// What a cold start opens. Replaces `openIntoSearch`; the old key is read
     /// once so an existing choice carries over.
     static let launchDestination = "launch_destination"
+    /// After how long away a return opens a new search: `NewSearchAfter`.
+    static let newSearchAfter = "new_search_after"
+    /// When the app last went to the background, in seconds since 1970.
+    static let leftAppAt = "left_app_at"
     static let askBeforeOpeningApps = "ask_before_opening_apps"
     static let httpsOnly = "https_only"
     static let keptPageLifetime = "kept_page_lifetime"

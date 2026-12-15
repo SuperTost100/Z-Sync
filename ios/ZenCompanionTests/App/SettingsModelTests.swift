@@ -53,6 +53,37 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertFalse(prefs.hasObject(PreferenceKeys.openIntoSearch, scope: .standard))
     }
 
+    // MARK: - New search after
+
+    func testNewSearchAfterIsNeverByDefaultAndPersists() {
+        let prefs = FakePreferences()
+        let model = makeModel(prefs)
+        XCTAssertEqual(model.newSearchAfter, .never)
+
+        model.newSearchAfter = .oneHour
+
+        XCTAssertEqual(prefs.string(PreferenceKeys.newSearchAfter, scope: .standard), "1_hour")
+        XCTAssertEqual(makeModel(prefs).newSearchAfter, .oneHour)
+    }
+
+    func testAnUnknownNewSearchAfterValueReadsAsNever() {
+        let prefs = FakePreferences()
+        prefs.setString("2_hours", PreferenceKeys.newSearchAfter, scope: .standard)
+
+        XCTAssertEqual(makeModel(prefs).newSearchAfter, .never)
+    }
+
+    func testTheTimeAwayIsCountedFromTheLastLeave() {
+        let prefs = FakePreferences()
+        let left = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertNil(NewSearchAfter.timeAway(in: prefs, now: left), "never left: unknown")
+
+        NewSearchAfter.noteLeft(at: left, in: prefs)
+
+        XCTAssertEqual(NewSearchAfter.timeAway(in: prefs, now: left.addingTimeInterval(90)), 90)
+        XCTAssertEqual(NewSearchAfter.timeAway(in: prefs, now: left.addingTimeInterval(-30)), -30)
+    }
+
     // MARK: - Spaces full screen
 
     func testSpacesFullScreenIsOffByDefaultAndPersists() {
@@ -226,6 +257,81 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertTrue(access.showsSaveKind)
         XCTAssertTrue(access.showsEssentialsColumns)
         XCTAssertTrue(access.showsLaunchDestinationSpaces)
+    }
+}
+
+/// The one decision behind "New search after": every choice, every edge.
+final class NewSearchAfterTests: XCTestCase {
+    private func opens(
+        _ setting: NewSearchAfter,
+        away: TimeInterval?,
+        coldStartOpens: LaunchDestination? = nil,
+        blockers: Set<NewSearchBlocker> = []
+    ) -> Bool {
+        NewSearchAfter.opensSearch(after: setting, away: away, coldStartOpens: coldStartOpens, blockers: blockers)
+    }
+
+    func testNeverOpensNothing() {
+        XCTAssertFalse(opens(.never, away: 0))
+        XCTAssertFalse(opens(.never, away: 365 * 24 * 3600))
+        XCTAssertFalse(opens(.never, away: nil))
+        XCTAssertFalse(opens(.never, away: 24 * 3600, coldStartOpens: .tabs))
+    }
+
+    func testFiveMinutesNeedsMoreThanFiveMinutes() {
+        XCTAssertFalse(opens(.fiveMinutes, away: 0))
+        XCTAssertFalse(opens(.fiveMinutes, away: 4 * 60 + 59))
+        XCTAssertFalse(opens(.fiveMinutes, away: 5 * 60), "exactly five minutes is not more")
+        XCTAssertTrue(opens(.fiveMinutes, away: 5 * 60 + 0.001))
+        XCTAssertTrue(opens(.fiveMinutes, away: 3 * 3600))
+    }
+
+    func testOneHourNeedsMoreThanAnHour() {
+        XCTAssertFalse(opens(.oneHour, away: 5 * 60 + 1))
+        XCTAssertFalse(opens(.oneHour, away: 3600))
+        XCTAssertTrue(opens(.oneHour, away: 3600 + 0.001))
+        XCTAssertTrue(opens(.oneHour, away: 2 * 24 * 3600))
+    }
+
+    func testAlwaysOpensOnEveryReturn() {
+        XCTAssertTrue(opens(.always, away: 0))
+        XCTAssertTrue(opens(.always, away: 1))
+        XCTAssertTrue(opens(.always, away: 3 * 3600))
+        XCTAssertTrue(opens(.always, away: nil, coldStartOpens: .tabs), "a cold start with no record")
+    }
+
+    func testAClockMovedBackIsNotLongEnough() {
+        XCTAssertFalse(opens(.fiveMinutes, away: -1))
+        XCTAssertFalse(opens(.oneHour, away: -2 * 3600))
+    }
+
+    func testAnUnknownTimeAwayIsNotLongEnough() {
+        XCTAssertFalse(opens(.fiveMinutes, away: nil, coldStartOpens: .tabs))
+        XCTAssertFalse(opens(.oneHour, away: nil, coldStartOpens: .lastTab))
+    }
+
+    func testEachBlockerKeepsTheScreen() {
+        for blocker in NewSearchBlocker.allCases {
+            XCTAssertFalse(opens(.always, away: 3600, blockers: [blocker]), "\(blocker)")
+            XCTAssertFalse(opens(.fiveMinutes, away: 3600, blockers: [blocker]), "\(blocker)")
+        }
+        XCTAssertFalse(opens(.always, away: 3600, blockers: [.media, .sheet]))
+    }
+
+    func testALinkThatBroughtTheAppBackOpensNoSearch() {
+        XCTAssertFalse(opens(.oneHour, away: 5 * 3600, blockers: [.openedForPage]))
+    }
+
+    func testAColdStartIntoANewSearchOpensOnlyThatOne() {
+        XCTAssertFalse(opens(.always, away: 3600, coldStartOpens: .search))
+        XCTAssertFalse(opens(.fiveMinutes, away: 3600, coldStartOpens: .search))
+    }
+
+    func testAColdStartAfterLongEnoughOpensASearchOverAnyOtherChoice() {
+        for destination in [LaunchDestination.tabs, .lastTab, .spaces] {
+            XCTAssertTrue(opens(.fiveMinutes, away: 600, coldStartOpens: destination), "\(destination)")
+            XCTAssertFalse(opens(.fiveMinutes, away: 60, coldStartOpens: destination), "\(destination)")
+        }
     }
 }
 

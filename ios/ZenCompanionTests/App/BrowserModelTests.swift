@@ -662,6 +662,115 @@ final class BrowserModelTests: XCTestCase {
         XCTAssertNil(model.launchPending)
     }
 
+    // MARK: - New search after
+
+    private func awayPreferences(
+        _ destination: LaunchDestination,
+        after setting: NewSearchAfter,
+        leftAgo away: TimeInterval?
+    ) -> FakePreferences {
+        let prefs = launchPreferences(destination)
+        prefs.setString(setting.rawValue, PreferenceKeys.newSearchAfter, scope: .standard)
+        if let away { NewSearchAfter.noteLeft(at: Date().addingTimeInterval(-away), in: prefs) }
+        return prefs
+    }
+
+    private func oneSpaceRepository() -> FakeSpacesRepository {
+        let repo = FakeSpacesRepository()
+        repo.cached = snapshot(["a"])
+        repo.refreshResult = .success(snapshot(["a"]))
+        return repo
+    }
+
+    func testAColdStartAfterLongEnoughOpensANewSearch() async {
+        let model = makeModel(oneSpaceRepository(), preferences: awayPreferences(.lastTab, after: .fiveMinutes, leftAgo: 600))
+
+        await model.initialLoad()
+
+        XCTAssertEqual(model.launchPending, .search)
+    }
+
+    func testAQuickColdStartFollowsOpenAppTo() async {
+        let model = makeModel(oneSpaceRepository(), preferences: awayPreferences(.lastTab, after: .oneHour, leftAgo: 600))
+
+        await model.initialLoad()
+
+        XCTAssertEqual(model.launchPending, .lastTab)
+    }
+
+    func testNeverLeavesTheLaunchAsItWas() async {
+        let model = makeModel(oneSpaceRepository(), preferences: awayPreferences(.tabs, after: .never, leftAgo: 30 * 24 * 3600))
+
+        await model.initialLoad()
+
+        XCTAssertNil(model.launchPending)
+    }
+
+    func testAColdStartIntoANewSearchStaysOneSearch() async {
+        let model = makeModel(oneSpaceRepository(), preferences: awayPreferences(.search, after: .always, leftAgo: 3600))
+
+        await model.initialLoad()
+
+        XCTAssertEqual(model.launchPending, .search)
+        model.consumeLaunchDestination()
+        await model.sceneBecameActive()
+        XCTAssertNil(model.launchPending)
+        XCTAssertNil(model.takeTimeAway(), "the launch is the return: nothing more opens")
+    }
+
+    func testAColdStartThatOpenedALinkOpensNoSearch() async {
+        let model = makeModel(oneSpaceRepository(), preferences: awayPreferences(.tabs, after: .always, leftAgo: 3600))
+
+        model.skipLaunchDestination()
+        await model.initialLoad()
+
+        XCTAssertNil(model.launchPending)
+    }
+
+    func testOnlyABackgroundMakesAReturn() async {
+        let model = makeModel(oneSpaceRepository(), preferences: awayPreferences(.tabs, after: .fiveMinutes, leftAgo: nil))
+        await model.initialLoad()
+        let left = Date()
+
+        XCTAssertNil(model.takeTimeAway(now: left), "inactive only: the app never left")
+
+        model.sceneEnteredBackground(at: left)
+        XCTAssertEqual(model.takeTimeAway(now: left.addingTimeInterval(420)), 420)
+        XCTAssertNil(model.takeTimeAway(now: left.addingTimeInterval(500)), "one look per return")
+    }
+
+    func testALeaveIsKeptForTheNextColdStart() async {
+        let prefs = awayPreferences(.tabs, after: .fiveMinutes, leftAgo: nil)
+        let model = makeModel(oneSpaceRepository(), preferences: prefs)
+        let left = Date()
+
+        model.sceneEnteredBackground(at: left)
+
+        XCTAssertEqual(NewSearchAfter.timeAway(in: prefs, now: left.addingTimeInterval(60)), 60)
+    }
+
+    func testAReturnThatOpenedAPageOpensNoSearch() async {
+        let model = makeModel(oneSpaceRepository(), preferences: awayPreferences(.tabs, after: .always, leftAgo: nil))
+        await model.initialLoad()
+
+        model.sceneEnteredBackground()
+        model.skipNewSearchAfterReturn()
+
+        XCTAssertNil(model.takeTimeAway())
+    }
+
+    func testAReturnBeforeTheLaunchOpenedLeavesItToTheLaunch() async {
+        // Signed in with no spaces yet, the launch's choice is still waiting.
+        let repo = FakeSpacesRepository()
+        repo.refreshResult = .failure(URLError(.notConnectedToInternet))
+        let model = makeModel(repo, preferences: awayPreferences(.search, after: .always, leftAgo: nil))
+        await model.initialLoad()
+
+        model.sceneEnteredBackground()
+
+        XCTAssertNil(model.takeTimeAway())
+    }
+
     // MARK: - Rename
 
     func testRenameTabUpdatesSnapshotBeforeWriteCompletes() async {

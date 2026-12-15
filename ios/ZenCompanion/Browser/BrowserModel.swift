@@ -105,6 +105,9 @@ final class BrowserModel {
     }
     /// The onboarding ran at this launch: the review waits for a later one.
     private let onboardingShownThisLaunch: Bool
+    /// When the app went to the background in this process, until the return
+    /// is looked at: what tells a return from a moment of inactivity.
+    private var leftAt: Date?
 
     init(
         account: AccountSnapshot?,
@@ -574,9 +577,17 @@ final class BrowserModel {
     /// cache loads). Signed out there are no spaces, so that choice falls back
     /// to the overview and stays open for a session that arrives later in
     /// this launch (a keychain read that failed for a moment, a quick sign-in).
+    /// "New search after" turns any choice into a new search once the app
+    /// was away long enough.
     func considerLaunchDestination(waitsForSpaces: Bool = true) {
         guard !launchConsidered else { return }
-        let destination = LaunchDestination.stored(in: preferences)
+        let chosen = LaunchDestination.stored(in: preferences)
+        let destination: LaunchDestination = NewSearchAfter.opensSearch(
+            after: NewSearchAfter.stored(in: preferences),
+            away: NewSearchAfter.timeAway(in: preferences, now: Date()),
+            coldStartOpens: chosen,
+            blockers: []
+        ) ? .search : chosen
         guard destination != .tabs else {
             launchConsidered = true
             return
@@ -614,6 +625,30 @@ final class BrowserModel {
     func skipLaunchDestination() {
         launchPending = nil
         launchConsidered = true
+    }
+
+    // MARK: - New search after a return
+
+    /// The app went to the background.
+    func sceneEnteredBackground(at now: Date = Date()) {
+        leftAt = now
+        NewSearchAfter.noteLeft(at: now, in: preferences)
+    }
+
+    /// How long the app was in the background, once per return. Nil when it
+    /// only went inactive (the app switcher, Control Centre, a system alert),
+    /// when the return already opened a page, or while the cold start's own
+    /// choice has yet to open.
+    func takeTimeAway(now: Date = Date()) -> TimeInterval? {
+        guard let leftAt else { return nil }
+        self.leftAt = nil
+        guard launchConsidered else { return nil }
+        return now.timeIntervalSince(leftAt)
+    }
+
+    /// The return brought a page of its own, such as a link: no new search.
+    func skipNewSearchAfterReturn() {
+        leftAt = nil
     }
 
     // MARK: - In-app review

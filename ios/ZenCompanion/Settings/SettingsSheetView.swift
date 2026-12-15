@@ -430,6 +430,37 @@ struct SettingsSheet: View {
         }
     }
 
+    /// "New search after", right under "Open app to", with what the choice
+    /// does on its own line underneath.
+    private var newSearchAfterRow: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SettingsRow(title: "settings.new_search_after", systemImage: "clock", scheme: scheme) {
+                Menu {
+                    ForEach(NewSearchAfter.allCases) { choice in
+                        Button {
+                            model.newSearchAfter = choice
+                        } label: {
+                            if model.newSearchAfter == choice {
+                                Label(choice.title, systemImage: "checkmark")
+                            } else {
+                                Text(choice.title)
+                            }
+                        }
+                    }
+                } label: {
+                    SettingsMenuValue(text: model.newSearchAfter.title, scheme: scheme)
+                }
+            }
+
+            Text(model.newSearchAfter.caption)
+                .zenFont(12, design: .rounded)
+                .foregroundStyle(Palette.ink(scheme).opacity(0.45))
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+        }
+    }
+
     // MARK: Controls
 
     /// The one group under Zen Sync: how the browser is laid out, what it
@@ -447,6 +478,10 @@ struct SettingsSheet: View {
             SettingsHairline(scheme: scheme)
 
             launchDestinationRow
+
+            SettingsHairline(scheme: scheme)
+
+            newSearchAfterRow
 
             SettingsHairline(scheme: scheme)
 
