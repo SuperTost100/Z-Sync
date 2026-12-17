@@ -129,10 +129,12 @@ internal const val BLOCKED_COUNT_BATCH_MS = 500L
  * Hands [PageBlocker]'s counts on at most once per [schedule] delay. An
  * ad-heavy page blocks 50 to 150 requests while it loads, and each count
  * reaching the page's state on its own recomposed the browser screen that
- * many times. Only the newest count is kept, and the last one always goes
- * out, so the number settles on the same exact count as before. A count from
- * an older document never replaces a newer one: [deliver] still drops counts
- * whose document is gone, and the newer document's count must not be lost.
+ * many times. Only the highest count is kept, and it always goes out.
+ * Counts come from several request threads, so 6 can arrive after 7 has; a
+ * document's count only grows, so the lower one is stale and is dropped, even
+ * when 7 already went out. A count from an older document never replaces a
+ * newer one: [deliver] still drops counts whose document is gone, and the
+ * newer document's count must not be lost.
  */
 internal class BlockedCountBatcher(
     /** Runs the runnable later, on the thread [deliver] expects. */
@@ -141,6 +143,9 @@ internal class BlockedCountBatcher(
 ) {
     private val latest = AtomicReference<Pair<Int, Int>?>(null)
     private val scheduled = AtomicBoolean(false)
+
+    /** The highest count offered so far for the newest document. */
+    private val highest = AtomicReference<Pair<Int, Int>?>(null)
 
     // The flag is cleared before the count is taken: a count offered after
     // the take finds the flag clear and schedules the next run itself.
@@ -151,9 +156,15 @@ internal class BlockedCountBatcher(
 
     /** Called from the WebView's request threads. */
     fun offer(generation: Int, count: Int) {
-        latest.getAndUpdate { old -> if (old != null && old.first > generation) old else generation to count }
+        val offered = generation to count
+        if (highest.updateAndGet { old -> if (old.covers(offered)) old else offered } != offered) return
+        latest.getAndUpdate { old -> if (old.covers(offered)) old else offered }
         if (scheduled.compareAndSet(false, true)) schedule(flush)
     }
+
+    /** True when this count is from a newer document, or from the same one and higher. */
+    private fun Pair<Int, Int>?.covers(other: Pair<Int, Int>): Boolean =
+        this != null && (first > other.first || (first == other.first && second > other.second))
 }
 
 /** The page's element-hiding rules, asked by [COSMETIC_SCRIPT] per document. */

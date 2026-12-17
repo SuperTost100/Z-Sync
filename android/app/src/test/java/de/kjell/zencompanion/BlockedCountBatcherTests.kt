@@ -77,6 +77,24 @@ class BlockedCountBatcherTests {
         assertEquals(listOf(0), shown)
     }
 
+    @Test
+    fun aLowerCountFromAnotherThreadDoesNotReplaceAHigherOne() {
+        batcher.offer(1, 6)
+        batcher.offer(1, 5)
+        runMain()
+        assertEquals(listOf(6), shown)
+    }
+
+    @Test
+    fun aLowerCountAfterADeliveryIsNotShown() {
+        batcher.offer(1, 7)
+        runMain()
+        batcher.offer(1, 6)
+        assertTrue(pending.isEmpty())
+        runMain()
+        assertEquals(listOf(7), shown)
+    }
+
     /**
      * The old path posted every count on its own; the page then showed the
      * last one whose document was still current. Batched, the page ends on
