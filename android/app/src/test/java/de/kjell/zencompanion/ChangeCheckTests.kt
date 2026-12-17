@@ -64,12 +64,12 @@ class ChangeCheckTests {
         AccountStore.restoreDefaultFactoriesForTests()
     }
 
-    /** A signed-in account whose server holds one space and the prefs record. */
-    private fun install(): ChangeCheckServer {
+    /** A signed-in account whose server holds one space and, unless [withPrefs] is false, the prefs record. */
+    private fun install(withPrefs: Boolean = true): ChangeCheckServer {
         SnapshotCache.invalidateMemory()
         val server = ChangeCheckServer(testAccountKb, keys)
         server.seedSpace("Space", keys)
-        server.seedPrefs(keys)
+        if (withPrefs) server.seedPrefs(keys)
         signInForTests(context, server)
         return server
     }
@@ -91,6 +91,27 @@ class ChangeCheckTests {
 
         assertEquals(listOf("/info/collections"), server.storagePaths)
         assertSame("the cached snapshot comes back as it was", first, second)
+    }
+
+    /** An account that doesn't sync Firefox settings has no `prefs`: missing from both answers, the check still skips. */
+    @Test
+    fun quietRefreshSkipsForAnAccountWithoutPrefs() = runBlocking<Unit> {
+        val server = install(withPrefs = false)
+
+        val first = quietRefresh()
+        assertTrue("/storage/spaces" in server.storagePaths)
+        server.clearLog()
+
+        val second = quietRefresh()
+
+        assertEquals(listOf("/info/collections"), server.storagePaths)
+        assertSame("the cached snapshot comes back as it was", first, second)
+
+        // Prefs that appear later are a change.
+        server.seedPrefs(keys)
+        server.clearLog()
+        quietRefresh()
+        assertTrue("/storage/spaces" in server.storagePaths)
     }
 
     /** A new time on any source collection means a full read; the keys are fetched again only when `crypto` changed. */

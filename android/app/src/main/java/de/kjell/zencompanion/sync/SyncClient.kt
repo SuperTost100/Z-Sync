@@ -26,12 +26,15 @@ data class SyncCollectionTimes(
     val modified: Map<String, Double>,
 ) {
     /**
-     * The times of [collections] alone, or null when one of them is missing:
-     * a collection the answer does not list is never taken as unchanged.
+     * The times of [collections] alone. A collection the answer does not list
+     * holds no data and stays out of the map, so two answers match only when
+     * the same collections are missing from both: a user with no synced
+     * `prefs` still gets the check, and a collection that appears or goes
+     * away is a change.
      */
-    fun only(collections: List<String>): SyncCollectionTimes? {
+    fun only(collections: List<String>): SyncCollectionTimes {
         val picked = linkedMapOf<String, Double>()
-        for (name in collections) picked[name] = modified[name] ?: return null
+        for (name in collections) modified[name]?.let { picked[name] = it }
         return SyncCollectionTimes(endpoint, picked)
     }
 }

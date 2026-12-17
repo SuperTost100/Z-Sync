@@ -35,13 +35,15 @@ struct SyncCollectionTimes: Equatable {
     let endpoint: String
     let modified: [String: Double]
 
-    /// The times of `collections` alone, or nil when one of them is missing:
-    /// a collection the answer does not list is never taken as unchanged.
-    func only(_ collections: [String]) -> SyncCollectionTimes? {
+    /// The times of `collections` alone. A collection the answer does not
+    /// list holds no data and stays out of the map, so two answers match only
+    /// when the same collections are missing from both: a user with no synced
+    /// `prefs` still gets the check, and a collection that appears or goes
+    /// away is a change.
+    func only(_ collections: [String]) -> SyncCollectionTimes {
         var picked: [String: Double] = [:]
         for name in collections {
-            guard let time = modified[name] else { return nil }
-            picked[name] = time
+            if let time = modified[name] { picked[name] = time }
         }
         return SyncCollectionTimes(endpoint: endpoint, modified: picked)
     }

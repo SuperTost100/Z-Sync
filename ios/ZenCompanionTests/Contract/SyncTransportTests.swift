@@ -698,6 +698,28 @@ final class SyncTransportTests: XCTestCase {
         XCTAssertEqual(second, first, "the cached snapshot comes back as it was, fetch time included")
     }
 
+    /// An account that doesn't sync Firefox settings has no `prefs`
+    /// collection. It is missing from both answers, so the check still skips.
+    func testQuietRefreshSkipsForAnAccountWithoutPrefs() async throws {
+        let server = try installChangeCheckServer(withPrefs: false)
+        defer { restoreAccountStore() }
+
+        let first = try await SpacesSyncService.refreshIfChanged()
+        XCTAssertTrue(server.storagePaths.contains("/storage/spaces"))
+        server.clearLog()
+
+        let second = try await SpacesSyncService.refreshIfChanged()
+
+        XCTAssertEqual(server.storagePaths, ["/info/collections"])
+        XCTAssertEqual(second, first)
+
+        // Prefs that appear later are a change.
+        try server.seedPrefs(keys: defaultKeys)
+        server.clearLog()
+        _ = try await SpacesSyncService.refreshIfChanged()
+        XCTAssertTrue(server.storagePaths.contains("/storage/spaces"))
+    }
+
     /// A new time on any collection the snapshot is built from means a full
     /// read. The keys are fetched again only when `crypto` changed.
     func testQuietRefreshDownloadsWhenAnyCollectionChanged() async throws {
@@ -1028,10 +1050,10 @@ final class SyncTransportTests: XCTestCase {
         nodes.contains { $0.url == url || containsURL(url, in: $0.children) }
     }
 
-    private func installChangeCheckServer() throws -> ChangeCheckServer {
+    private func installChangeCheckServer(withPrefs: Bool = true) throws -> ChangeCheckServer {
         let server = ChangeCheckServer(kB: accountKB, keys: defaultKeys)
         try server.seedSpace(name: "Space", keys: defaultKeys)
-        try server.seedPrefs(keys: defaultKeys)
+        if withPrefs { try server.seedPrefs(keys: defaultKeys) }
         try installAccount(transport: server)
         return server
     }
