@@ -20,6 +20,9 @@ struct ZenCompanionApp: App {
         FirstLaunch.record()
         // A page's audio and video keep going when the app is in the background.
         BackgroundPlayback.configureAudioSession()
+        // Knows the network before the first icon lookup asks, so hosts
+        // remembered as unreachable on it are skipped from launch on.
+        NetworkKind.start()
     }
 
     var body: some Scene {

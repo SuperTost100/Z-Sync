@@ -824,4 +824,12 @@ enum NetworkKind {
         _ = monitor
         return lock.withLock { latest }
     }
+
+    /// Starts watching at app start. The first answer arrives a moment later
+    /// on the monitor's queue; until then `current()` is nil and the
+    /// unreachable-host memory is not consulted, so the icon prefetch at
+    /// launch would wait out every remembered host again.
+    static func start() {
+        _ = monitor
+    }
 }
