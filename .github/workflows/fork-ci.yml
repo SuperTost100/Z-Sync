@@ -59,17 +59,19 @@ jobs:
           fetch-depth: 0
       # Upstream main does not compile on Xcode 26.6. fix/xcode-26-6-typecheck
       # has one fix commit per upstream base it was written for, on its
-      # first-parent line. Each is tried in turn and kept only if it applies,
-      # so a branch cut from an older main or from today's gets the fix that
-      # fits, and no upstream commits come along with it.
+      # first-parent line. Every commit upstream main has is left out, so only
+      # those fix commits are candidates. Each is tried in turn and kept only
+      # if it applies, so a branch cut from an older main or from today's gets
+      # the fix that fits, and nothing else comes along.
       - name: Apply the Xcode 26.6 compile fix
         if: ${{ inputs.compile_fix }}
         working-directory: .
         run: |
           git config user.name ci && git config user.email ci@example.invalid
-          git fetch origin fix/xcode-26-6-typecheck
+          git fetch origin fix/xcode-26-6-typecheck:refs/ci/fix
+          git fetch https://github.com/Kjell6/Tara-Browser.git main:refs/ci/upstream
           applied=0
-          for c in $(git rev-list --reverse --first-parent --no-merges HEAD..FETCH_HEAD); do
+          for c in $(git rev-list --reverse --first-parent --no-merges refs/ci/fix --not HEAD refs/ci/upstream); do
             if git cherry-pick -x "$c" > /dev/null 2>&1; then
               echo "applied: $(git log -1 --format='%h %s' "$c")"
               applied=1
