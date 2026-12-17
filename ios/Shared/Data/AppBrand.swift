@@ -1,11 +1,8 @@
-import Foundation
-
-/// The app's name as the UI uses it: the name for the bookmarks and
-/// essentials the app keeps itself ("Z-Sync Bookmarks"). Change it here and
-/// every label follows. Keep it equal to `CFBundleDisplayName` in both
-/// Info.plists.
+/// The app's short name for labels, also for the bookmarks and essentials the
+/// app keeps itself ("Tara Bookmarks"). Same as the home-screen label
+/// (`CFBundleDisplayName`). Full sentences spell out "Tara Browser".
 ///
-/// Android port: `R.string.app_name` (`res/values/strings.xml`).
+/// Android port: `R.string.launcher_label` (`res/values/strings.xml`).
 enum AppBrand {
-    static let name = "Z-Sync"
+    static let name = "Tara"
 }

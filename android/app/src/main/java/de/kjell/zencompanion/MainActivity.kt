@@ -4,17 +4,18 @@ import de.kjell.zencompanion.data.SearchEssentialsStore
 import android.app.PictureInPictureParams
 import android.app.Activity
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.fragment.app.FragmentActivity
+import de.kjell.zencompanion.ui.browser.PrivateTabLock
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -37,7 +38,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -51,16 +51,17 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Velocity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.withResumed
 import de.kjell.zencompanion.review.PlayInAppReview
 import de.kjell.zencompanion.sync.ZenSpaces
 import de.kjell.zencompanion.ui.AppViewModel
+import de.kjell.zencompanion.ui.browser.AppOffer
 import de.kjell.zencompanion.ui.browser.BrowserDefaults
 import de.kjell.zencompanion.ui.browser.BrowserPages
 import de.kjell.zencompanion.ui.browser.BackgroundPlayback
@@ -72,9 +73,13 @@ import de.kjell.zencompanion.ui.browser.SpacePeekScrim
 import de.kjell.zencompanion.ui.bookmarks.BookmarkDestinationNames
 import de.kjell.zencompanion.ui.components.BookmarkSourceIcon
 import de.kjell.zencompanion.ui.components.DefaultBrowser
+import de.kjell.zencompanion.ui.components.nonBrowserApp
+import de.kjell.zencompanion.ui.components.nonBrowserAppLabel
 import de.kjell.zencompanion.ui.components.openURLExternally
+import de.kjell.zencompanion.ui.components.openURLInApp
 import de.kjell.zencompanion.ui.screens.DrawerMotion
 import de.kjell.zencompanion.ui.screens.BookmarksPage
+import de.kjell.zencompanion.ui.screens.BrowserLinkAction
 import de.kjell.zencompanion.ui.screens.DrawerBackHandle
 import de.kjell.zencompanion.ui.screens.DrawerReturnStrip
 import de.kjell.zencompanion.ui.screens.LocalSpacesDrawer
@@ -87,63 +92,58 @@ import de.kjell.zencompanion.ui.screens.drawerCard
 import de.kjell.zencompanion.ui.screens.incomingWebLink
 import de.kjell.zencompanion.ui.screens.rememberDisplayCornerRadius
 import de.kjell.zencompanion.ui.screens.rememberSpacesDrawerState
+import de.kjell.zencompanion.ui.screens.webLinkAction
 import de.kjell.zencompanion.ui.sheets.SettingsSheet
 import de.kjell.zencompanion.ui.sheets.SignInHelpSheet
 import de.kjell.zencompanion.ui.sheets.SyncedActivityContent
-import de.kjell.zencompanion.ui.sheets.WhatsNewSheet
-import de.kjell.zencompanion.ui.sheets.ContentBlockingSetupScreen
 import de.kjell.zencompanion.data.BookmarksSource
 import de.kjell.zencompanion.data.BrowserControlsMode
+import de.kjell.zencompanion.data.BrowserSettings
 import de.kjell.zencompanion.data.ContentBlocking
 import de.kjell.zencompanion.data.LaunchDestination
+import de.kjell.zencompanion.data.reachable
+import de.kjell.zencompanion.data.OnboardingOpening
 import de.kjell.zencompanion.data.OnboardingStore
-import de.kjell.zencompanion.ui.screens.OnboardingScreen
+import de.kjell.zencompanion.data.WhatsNewStore
+import de.kjell.zencompanion.ui.onboarding.OnboardingChoicesSaver
+import de.kjell.zencompanion.ui.onboarding.OnboardingFlow
+import de.kjell.zencompanion.ui.screens.Legal
 import de.kjell.zencompanion.ui.sendtab.SendTabHintBanner
 import de.kjell.zencompanion.ui.sendtab.SendTabHints
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import de.kjell.zencompanion.ui.sheets.WhatsNewSheet
 import de.kjell.zencompanion.ui.sheets.ZenSheet
 import de.kjell.zencompanion.ui.theme.ZenTheme
 import de.kjell.zencompanion.ui.theme.ZenLayout
+import de.kjell.zencompanion.widget.WidgetLink
+import de.kjell.zencompanion.widget.WidgetPublisher
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** A page that waits for the content-blocking answer, so it loads with the reader's choice. */
-private data class PendingPage(
-    val url: String?,
-    val title: String?,
-    val openedFromSpace: Boolean,
-)
-
-/** Keeps a page waiting for the blocking answer across configuration changes. */
-private val PendingPageSaver = listSaver<PendingPage?, Any?>(
-    save = { page ->
-        if (page == null) emptyList() else listOf(page.url, page.title, page.openedFromSpace)
-    },
-    restore = { values ->
-        if (values.isEmpty()) null else PendingPage(
-            values[0] as String?,
-            values[1] as String?,
-            values[2] as Boolean,
-        )
-    },
-)
-
-/** A web link another app handed over that has not opened yet. */
-private const val PENDING_LINK_KEY = "pendingIncomingLink"
+/** Web links other apps handed over that have not opened yet. */
+private const val PENDING_LINKS_KEY = "pendingIncomingLinks"
 
 /**
  * Entry point: the spaces browser, signed in or not (port of `HomeView`).
  */
-class MainActivity : ComponentActivity() {
+/**
+ * A `FragmentActivity`, not a plain `ComponentActivity`: the system's
+ * biometric prompt for locked private tabs lives on a fragment.
+ */
+class MainActivity : FragmentActivity() {
     /** One instance for the activity's lifetime, shared with the composition. */
     private lateinit var appViewModel: AppViewModel
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        PrivateTabLock.load(applicationContext)
         appViewModel = ViewModelProvider(this, AppViewModel.Factory(applicationContext))
             .get(AppViewModel::class.java)
         enableEdgeToEdge()
@@ -154,7 +154,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             openIncomingLink(intent)
         } else {
-            savedInstanceState.getString(PENDING_LINK_KEY)?.let(appViewModel::openLinkFromAnotherApp)
+            savedInstanceState.getStringArrayList(PENDING_LINKS_KEY)?.forEach(appViewModel::openLinkFromAnotherApp)
         }
         setContent {
             ZenTheme {
@@ -170,7 +170,7 @@ class MainActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
         // Only a link that has not opened yet is kept; consuming it clears the
         // value, so a restart never reopens the page.
-        outState.putString(PENDING_LINK_KEY, appViewModel.incomingLink.value)
+        outState.putStringArrayList(PENDING_LINKS_KEY, ArrayList(appViewModel.waitingIncomingLinks))
     }
 
     /**
@@ -183,7 +183,10 @@ class MainActivity : ComponentActivity() {
         openIncomingLink(intent)
     }
 
-    /** Only `VIEW` intents with an `http`/`https` or `zsync` data URI carry a web link. */
+    /**
+     * Only `VIEW` intents with an `http`/`https`, `tara` or `zsync` data URI
+     * carry a web link; `tara://widget/…` is a widget's tap.
+     */
     private fun openIncomingLink(intent: Intent?) {
         // Reopening the app from Recents can replay the launch intent that
         // brought it there, with no saved instance state, so the old link
@@ -192,6 +195,13 @@ class MainActivity : ComponentActivity() {
         val launchedFromHistory = intent != null &&
             (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         if (launchedFromHistory) return
+        // A tap on one of the home-screen widgets.
+        if (intent?.action == Intent.ACTION_VIEW) {
+            WidgetLink.parse(intent.dataString)?.let {
+                appViewModel.openWidgetLink(it)
+                return
+            }
+        }
         val address = incomingWebLink(intent?.action, intent?.scheme, intent?.dataString) ?: return
         appViewModel.openLinkFromAnotherApp(address)
     }
@@ -203,13 +213,47 @@ class MainActivity : ComponentActivity() {
      */
     override fun onResume() {
         super.onResume()
+        PrivateTabLock.setInFront(true)
         // A playback service the system refused to start in the background
         // gets its second chance now that the app is in front.
         BackgroundPlayback.appResumed()
     }
 
+    /**
+     * Leaving the screen, even for Recents, locks the private tabs again; a
+     * rotation does not, nor does the system's own unlock prompt.
+     */
+    override fun onPause() {
+        super.onPause()
+        PrivateTabLock.setInFront(false)
+        if (!isChangingConfigurations) PrivateTabLock.lock()
+    }
+
+    /**
+     * Recents, or another app over this one in split screen: the app stays
+     * resumed there, so this is where it leaves the front.
+     */
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        PrivateTabLock.setInFront(isTopResumedActivity)
+        if (!isTopResumedActivity && !isChangingConfigurations) PrivateTabLock.lock()
+    }
+
+    /** Gone from the screen; a prompt's own PIN screen is not leaving. */
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) PrivateTabLock.lock()
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        // The person left (Home, Recents): locked even if a prompt was up.
+        // Up to Android 10 the prompt's PIN screen is an activity of its own,
+        // and opening it gives this same hint: that is no leaving. Its prompt
+        // is for a page that is locked already, so nothing stays open.
+        val pinScreenOpening = PrivateTabLock.state.value.authenticating &&
+            Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q
+        if (!pinScreenOpening) PrivateTabLock.lock(left = true)
         // Android 12 and later enter on their own, from the params below.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
         if (!PictureInPicture.fullscreenVideoActive || isInPictureInPictureMode) return
@@ -237,8 +281,6 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
     val session by viewModel.session.collectAsState()
     val preferences by viewModel.preferences.collectAsState()
     val activityState by viewModel.activity.collectAsState()
-    val whatsNewVisible by viewModel.whatsNewVisible.collectAsState()
-    val blockingAsked by ContentBlocking.asked.collectAsState()
     val signedIn = session != null
     // One bookmarks page per source that is on and usable, Custom first.
     val bookmarkSources = remember(preferences.bookmarksCustomEnabled, preferences.bookmarksZenEnabled, session) {
@@ -259,21 +301,51 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
     // The source the standalone bookmarks sheet shows. With two sources on it
     // starts on the one opened last; its chips switch between them.
     var sheetSourceChoice by rememberSaveable { mutableStateOf<String?>(null) }
-    var pendingPage by rememberSaveable(stateSaver = PendingPageSaver) { mutableStateOf<PendingPage?>(null) }
     val sessionNotice by viewModel.sessionNotice.collectAsState()
     val context = LocalContext.current
     val onboardingStore = remember { OnboardingStore(context.applicationContext) }
-    // Up from the first frame on a fresh install. A debug build shows it again
-    // when started with `--ez showOnboarding true`.
-    var showOnboarding by rememberSaveable {
-        mutableStateOf(
-            onboardingStore.shouldShow() ||
-                (BuildConfig.DEBUG && (context as? Activity)?.intent?.getBooleanExtra("showOnboarding", false) == true),
-        )
+    // What the onboarding opens on while it is due at this launch. A debug
+    // build shows it again when started with `--ez showOnboarding true`, or
+    // `showOnboardingUpdate` for the page an earlier reader gets.
+    val pendingOnboarding = remember {
+        val extras = (context as? Activity)?.intent?.takeIf { BuildConfig.DEBUG }
+        when {
+            extras?.getBooleanExtra("showOnboarding", false) == true -> OnboardingOpening.WELCOME
+            extras?.getBooleanExtra("showOnboardingUpdate", false) == true -> OnboardingOpening.UPDATE
+            else -> onboardingStore.pending()
+        }.also { if (it != null) viewModel.noteOnboardingShown() }
+    }
+    // Up from the first frame, so the home screen never flashes before it.
+    var showOnboarding by rememberSaveable { mutableStateOf(pendingOnboarding != null) }
+    var onboardingOpening by rememberSaveable { mutableStateOf(pendingOnboarding ?: OnboardingOpening.WELCOME) }
+    // The saved settings it started from: it writes back only what changed.
+    var onboardingStart by rememberSaveable(stateSaver = OnboardingChoicesSaver) {
+        mutableStateOf(viewModel.onboardingChoices(ContentBlocking.settings.value))
     }
     // The Settings row shows the same screens again: it must not count as the
     // first run, so finishing it leaves the "seen" flag untouched.
     var onboardingFromSettings by rememberSaveable { mutableStateOf(false) }
+    // The release notes, once, at a plain start of the app. After a moment, so
+    // the first frame has settled and the launch went where it goes. A debug
+    // build shows them again when started with `--ez showWhatsNew true`.
+    val keyboardScope = rememberCoroutineScope()
+    var showWhatsNew by rememberSaveable { mutableStateOf(false) }
+    val whatsNewStore = remember { WhatsNewStore(context.applicationContext, BuildConfig.VERSION_NAME) }
+    val whatsNewLifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(Unit) {
+        delay(600)
+        // Not while the reader is away: the notes count as shown from here on.
+        whatsNewLifecycle.withResumed {
+            val forced = BuildConfig.DEBUG &&
+                (context as? Activity)?.intent?.getBooleanExtra("showWhatsNew", false) == true
+            val covered = showOnboarding || showSettings || showSignIn || showBookmarksSheet
+            if (covered || session?.isDemo == true || !viewModel.mayShowWhatsNew) return@withResumed
+            if (!forced && !whatsNewStore.shouldPresent()) return@withResumed
+            whatsNewStore.markPresented()
+            viewModel.noteWhatsNewShown()
+            showWhatsNew = true
+        }
+    }
     val pages = remember { BrowserPages.shared(context, viewModel.browserRepository) }
     // The Settings zoom and desktop default for every page opened from now on.
     // Keyed, so they are written only when they change, and in a LaunchedEffect
@@ -299,12 +371,13 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
     // "Open app to" is where the app already is on the first frame, instead of
     // coming in after the start: the spaces open, or the page is showing. A
     // link from another app is the page this launch is for, so it keeps the
-    // usual way in.
-    val launchDeferred = incomingLink != null || showSettings
+    // usual way in. A launch into the onboarding opens nothing until it is
+    // done, so no keyboard comes up over it.
+    val launchedIntoOnboarding = remember { showOnboarding }
+    val launchDeferred = incomingLink != null || showSettings || launchedIntoOnboarding
     val launchDestination = remember { preferences.launchDestination }
-    // A new tab with the field focused. The blocker's question goes first, so
-    // it is not opened here before the answer.
-    val launchIntoSearch = !launchDeferred && blockingAsked &&
+    // A new tab with the field focused.
+    val launchIntoSearch = !launchDeferred &&
         launchDestination == LaunchDestination.SEARCH
     // The page on screen when the app last left, when one stayed.
     val launchIntoLastPage = !launchDeferred &&
@@ -356,17 +429,6 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
         }
     }
 
-    // Once per app version, after the first frame has had a moment to settle,
-    // and only for readers who used an earlier version (see WhatsNewController).
-    // Only the main activity reaches this: sharing from another app opens
-    // ShareActivity, which never builds AppViewModel, so a share cannot
-    // trigger the sheet. The browser is always the app's screen now, so the
-    // notes show over it as well as over the spaces.
-    LaunchedEffect(Unit) {
-        delay(450)
-        viewModel.presentWhatsNewIfNeeded()
-    }
-
     val spaces = browser.snapshot.spaces
     val currentSpace = spaces.getOrNull(browser.selectedIndex) ?: spaces.firstOrNull() ?: ZenSpaces.ZenSpace(
         id = "",
@@ -378,9 +440,9 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
     )
 
     /** Opens a page in the one browser and closes the drawer over it. */
-    fun openPage(url: String?, title: String?, openedFromSpace: Boolean) {
+    fun openPage(url: String?, title: String?, openedFromSpace: Boolean, appOffer: AppOffer? = null) {
         pages.updateSpaces(spaces, currentSpace.id)
-        pages.open(url, title, openedFromSpace)
+        pages.open(url, title, openedFromSpace, appOffer = appOffer)
         // A sheet would cover the page; close it like tapping a link does. The
         // bookmarks sheet goes too: an incoming VIEW intent or a received tab
         // opens behind it otherwise.
@@ -394,13 +456,15 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
         title: String?,
         openedFromSpace: Boolean = false,
         fromAnotherApp: Boolean = false,
+        /** A saved link (a tab or bookmark) the reader chose: its app may take it. */
+        savedLink: Boolean = openedFromSpace,
     ) {
         // "Open space links in default browser" is about the spaces drawer: only
         // a tab opened there leaves. A link another app handed over opens here
         // instead, since sending it out again would hand it straight back once
-        // Z-Sync is the default browser, and so does a tab sent from another
-        // device. While Z-Sync holds the browser role the option has no effect
-        // (the system would only return the link to Z-Sync), so it is ignored
+        // Tara Browser is the default browser, and so does a tab sent from another
+        // device. While Tara Browser holds the browser role the option has no effect
+        // (the system would only return the link to Tara Browser), so it is ignored
         // then; the Settings row stays as it is and applies again once it doesn't.
         if (
             openedFromSpace &&
@@ -410,31 +474,45 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
             !DefaultBrowser.isDefault(context)
         ) {
             openURLExternally(context, url)
-        } else if (url != null && openedFromSpace && preferences.peekSpaceTabs && blockingAsked) {
+            return
+        }
+        // A bookmark or tab whose site has an app, a Google Docs link say, is
+        // handled as a tapped link is: the app takes it at once, or the page
+        // opens here with the app offered when the reader asks first.
+        var appOffer: AppOffer? = null
+        if (url != null && savedLink && !fromAnotherApp) {
+            val uri = Uri.parse(url)
+            when (
+                webLinkAction(
+                    fromUrl = null,
+                    toUrl = url,
+                    hasGesture = true,
+                    isMainFrame = true,
+                    askBeforeApps = BrowserSettings.askBeforeOpeningApps(context),
+                    hasApp = { nonBrowserApp(context, uri) != null },
+                )
+            ) {
+                BrowserLinkAction.OPEN_NOW -> if (openURLInApp(context, uri)) return
+                BrowserLinkAction.ASK -> appOffer = AppOffer(nonBrowserAppLabel(context, uri), uri)
+                else -> Unit
+            }
+        }
+        if (url != null && openedFromSpace && preferences.peekSpaceTabs) {
             // "Preview tabs from spaces": the tab floats over the spaces
             // instead of opening, until the reader opens or closes it.
             pages.updateSpaces(spaces, currentSpace.id)
             pages.startPeek(url, title)
-        } else if (!blockingAsked) {
-            // The first browser waits for the content-blocking answer, so its
-            // first page already loads with the reader's choice.
-            pendingPage = PendingPage(url, title, openedFromSpace)
+            appOffer?.let { offer ->
+                pages.peek?.viewModel?.onExternalAppRequested(offer.label) {
+                    if (!openURLInApp(context, offer.url)) pages.peek?.viewModel?.onLinkUnavailable()
+                }
+            }
         } else {
             // A preview left behind another way (a link from another app, a
             // sent tab) goes too: the browser is what is wanted.
             pages.endPeek()
-            openPage(url, title, openedFromSpace)
+            openPage(url, title, openedFromSpace, appOffer)
         }
-    }
-
-    // The answer came: the pages that waited load, and the page held for the
-    // answer opens now, with the choice made.
-    LaunchedEffect(blockingAsked) {
-        if (!blockingAsked) return@LaunchedEffect
-        pages.blockingAnswerGiven()
-        val page = pendingPage ?: return@LaunchedEffect
-        pendingPage = null
-        openPage(page.url, page.title, page.openedFromSpace)
     }
 
     // Showing the spaces leaves the browser, as going home did: the pages that
@@ -453,6 +531,7 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
     // on screen, like iOS. Stops for a configuration change (dark mode, window
     // resize) are not a trip away.
     val lifecycleOwner = LocalLifecycleOwner.current
+    val onboardingUp = rememberUpdatedState(showOnboarding)
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -463,7 +542,8 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
                 }
                 // Start and every return to the foreground: collect tabs other
                 // devices sent while the app was away (or just now).
-                Lifecycle.Event.ON_RESUME -> viewModel.receiveSentTabs()
+                // Not while the onboarding is up: they would wait in memory only.
+                Lifecycle.Event.ON_RESUME -> if (!onboardingUp.value) viewModel.receiveSentTabs()
                 Lifecycle.Event.ON_STOP ->
                     if ((context as? Activity)?.isChangingConfigurations != true) {
                         pages.appWentToBackground()
@@ -484,18 +564,28 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
     }
 
     val launchPending by viewModel.launchPending.collectAsState()
-    LaunchedEffect(launchPending) {
-        val destination = launchPending ?: return@LaunchedEffect
+    // The launch waits behind the first onboarding and then opens what was just
+    // chosen there. Shown again from Settings, the onboarding opens nothing.
+    var launchesAfterOnboarding by rememberSaveable { mutableStateOf(showOnboarding) }
+    LaunchedEffect(launchPending, showOnboarding) {
+        if (showOnboarding) return@LaunchedEffect
+        val destination = if (launchesAfterOnboarding) {
+            viewModel.preferences.value.launchDestination.reachable(signedIn)
+        } else {
+            launchPending ?: return@LaunchedEffect
+        }
+        launchesAfterOnboarding = false
         // Leave the settings or activity sheet where the user left it. A link
         // from another app is the tab this launch is for.
         if (incomingLink == null && !showSettings) {
             when (destination) {
                 // A new tab with the address field focused and the keyboard
                 // up: the browser opened it on its first frame. Only when it
-                // could not (the blocker's question goes first) it opens here.
+                // could not (the onboarding was up) it opens here.
                 LaunchDestination.SEARCH -> if (pages.active == null) openBrowser(null, null)
-                // The tab switcher is where the browser starts already.
-                LaunchDestination.TABS -> Unit
+                // The tab switcher is where the browser starts already. Only
+                // saved spaces, changed in the onboarding, are open over it.
+                LaunchDestination.TABS -> if (openPages.isNotEmpty() && drawer.isOpen) drawer.close()
                 // The page on screen when the app last left; the tab switcher
                 // when nothing stayed. The browser opened onto it already.
                 LaunchDestination.LAST_TAB -> {
@@ -512,15 +602,84 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
         viewModel.consumeLaunchDestination()
     }
 
-    // A web link from another app: the reader chose Z-Sync for it, so it opens
+    // A web link from another app: the reader chose Tara Browser for it, so it opens
     // on top of the spaces screen — signed out included. Consumed first, so
     // recomposition cannot open it twice.
-    LaunchedEffect(incomingLink) {
+    LaunchedEffect(incomingLink, showOnboarding) {
         val url = incomingLink ?: return@LaunchedEffect
+        if (showOnboarding) return@LaunchedEffect
         viewModel.consumeIncomingLink()
         // A sheet would cover the page; openPage closes it too.
         showSettings = false
+        showWhatsNew = false
         openBrowser(url, null, fromAnotherApp = true)
+    }
+
+    // A tap on a home-screen widget, acted on once the spaces screen is up.
+    // Each lands where the same action in the app leads (iOS `takeWidgetLink`).
+    var overviewRequests by remember { mutableIntStateOf(0) }
+    val widgetLink by viewModel.widgetLink.collectAsState()
+    LaunchedEffect(widgetLink, showOnboarding) {
+        val link = widgetLink ?: return@LaunchedEffect
+        if (showOnboarding) return@LaunchedEffect
+        viewModel.consumeWidgetLink()
+        // A launch destination still waiting would undo where the widget leads.
+        viewModel.consumeLaunchDestination()
+        showSettings = false
+        showWhatsNew = false
+        when (link) {
+            // A new tab with the field focused and the keyboard up.
+            WidgetLink.Search -> {
+                showBookmarksSheet = false
+                openBrowser(null, null)
+            }
+            WidgetLink.Tabs -> {
+                pages.endPeek()
+                showBookmarksSheet = false
+                drawer.close()
+                overviewRequests += 1
+            }
+            // The space looked at last, never the bookmarks page.
+            WidgetLink.Spaces -> {
+                showBookmarksSheet = false
+                if (browser.bookmarksPage != null) viewModel.hideBookmarks()
+                drawer.open()
+            }
+            WidgetLink.Bookmarks -> {
+                if (signedIn && spaces.isNotEmpty()) {
+                    showBookmarksSheet = false
+                    viewModel.showBookmarks(0)
+                    drawer.open()
+                } else if (bookmarkSources.isNotEmpty()) {
+                    if (bookmarkSources.none { it.storageValue == sheetSourceChoice }) {
+                        sheetSourceChoice = bookmarkSources.first().storageValue
+                    }
+                    showBookmarksSheet = true
+                }
+            }
+            // The search essentials live in Settings.
+            WidgetLink.Essentials -> {
+                showBookmarksSheet = false
+                showSettings = true
+            }
+            is WidgetLink.Space -> {
+                showBookmarksSheet = false
+                val index = spaces.indexOfFirst { it.id == link.id }
+                if (index >= 0) viewModel.selectSpace(index)
+                drawer.open()
+            }
+            // Handed over as a link from another app before it gets here.
+            is WidgetLink.Open -> Unit
+        }
+    }
+
+    // What the widgets show: the search essentials as the search shows them,
+    // and the spaces. Written after a short pause, so a burst of changes is
+    // drawn once.
+    val widgetEssentials = searchEssentials.tiles(browser.snapshot, signedIn)
+    LaunchedEffect(widgetEssentials, signedIn, spaces) {
+        delay(400)
+        WidgetPublisher.update(context, widgetEssentials, signedIn, spaces)
     }
 
     // The archive in the history sheet belongs to the account, but the sheet
@@ -541,7 +700,11 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
     // Tabs another device sent: every one becomes an open page, the newest
     // last and therefore on screen. The browser is the app's screen now, so
     // the newest opens in it and the spaces get out of the way.
-    LaunchedEffect(Unit) {
+    LaunchedEffect(showOnboarding) {
+        // They wait in their channel while the onboarding is up.
+        if (showOnboarding) return@LaunchedEffect
+        // The poll skipped while it was up.
+        viewModel.receiveSentTabs()
         viewModel.receivedTabs.collect { batch ->
             // Polled for the account that has since signed out: never open it.
             if (viewModel.isStaleReceivedTabs(batch.generation)) return@collect
@@ -579,11 +742,11 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
 
         // A preview is the only thing a screen reader reaches while it is up:
         // the spaces (or the page) behind it are dimmed, not offered.
-        val behindPeek = if (peek != null) Modifier.clearAndSetSemantics { } else Modifier
+        // The same goes for the onboarding, which covers everything.
+        val behindPeek = if (peek != null || showOnboarding) Modifier.clearAndSetSemantics { } else Modifier
 
         SpacesBrowserScreen(
             signedIn = signedIn,
-            isDemo = session?.isDemo == true,
             state = browser,
             essentialsColumns = preferences.essentialsColumns,
             sessionNotice = sessionNotice,
@@ -651,10 +814,13 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
                 tabLayout = preferences.tabLayout,
                 linkPreviews = preferences.linkPreviews,
                 sendTabProvider = viewModel.sendTabProvider,
-                essentials = searchEssentials.tiles(browser.snapshot, signedIn),
+                essentials = widgetEssentials,
+                overviewRequests = overviewRequests,
                 onDismiss = {},
                 onOpenSettings = { showSettings = true },
                 zenArchive = zenArchive,
+                keptPageLifetime = preferences.keptPageLifetime,
+                onSetKeptPageLifetime = { viewModel.setKeptPageLifetime(it) },
                 modifier = Modifier
                     .fillMaxSize()
                     .drawerCard(drawer, rememberDisplayCornerRadius())
@@ -695,9 +861,24 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
         BackHandler(enabled = peek != null) { peekCloseRequest += 1 }
 
         if (showOnboarding) {
-            OnboardingScreen(
-                onFinish = {
-                    if (!onboardingFromSettings) onboardingStore.markCompleted()
+            OnboardingFlow(
+                opening = onboardingOpening,
+                initial = onboardingStart,
+                customEngines = preferences.customSearchEngines,
+                isSignedIn = signedIn,
+                onSignIn = { showSignIn = true },
+                onSignInHelp = { showSignInHelp = true },
+                onOpenChangelog = { openURLExternally(context, Legal.changelogURL) },
+                onFinish = { choices ->
+                    viewModel.saveOnboarding(choices, onboardingStart)
+                    // Only a changed choice is written, like every other setting.
+                    val blocking = choices.blocking(ContentBlocking.settings.value, onboardingStart)
+                    if (blocking != ContentBlocking.settings.value) ContentBlocking.update(blocking)
+                    if (!onboardingFromSettings) {
+                        onboardingStore.markCompleted()
+                        // It told what is new already.
+                        whatsNewStore.markPresented()
+                    }
                     onboardingFromSettings = false
                     showOnboarding = false
                 },
@@ -860,6 +1041,26 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
     }
 
 
+    if (showWhatsNew) {
+        // Also for a sheet that came back with the saved state.
+        LaunchedEffect(Unit) { viewModel.noteWhatsNewShown() }
+        WhatsNewSheet(onDismiss = { showWhatsNew = false })
+        // A launch into the search: its field kept the focus, but the sheet
+        // took its keyboard.
+        val window = LocalWindowInfo.current
+        val keyboard = LocalSoftwareKeyboardController.current
+        DisposableEffect(Unit) {
+            onDispose {
+                if (pages.active?.viewModel?.state?.value?.isAddressFocused == true) {
+                    keyboardScope.launch {
+                        snapshotFlow { window.isWindowFocused }.first { it }
+                        keyboard?.show()
+                    }
+                }
+            }
+        }
+    }
+
     if (showSettings) {
         SettingsSheet(
             signedIn = signedIn,
@@ -879,6 +1080,7 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
             onSetEssentialsColumns = { viewModel.setEssentialsColumns(it) },
             onSetSaveKind = { viewModel.setSaveKind(it) },
             onSetBookmarkSourceEnabled = { source, enabled -> viewModel.setBookmarkSourceEnabled(source, enabled) },
+            onSetBookmarksZenToolbarOnly = { viewModel.setBookmarksZenToolbarOnly(it) },
             onSetLaunchDestination = { viewModel.setLaunchDestination(it) },
             onSetSpacesFullScreen = { viewModel.setSpacesFullScreen(it) },
             onSetPeekSpaceTabs = { viewModel.setPeekSpaceTabs(it) },
@@ -899,14 +1101,12 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
                 // phone's, not the account's.
                 viewModel.signOut()
             },
-            onOpenWhatsNew = {
-                showSettings = false
-                viewModel.openWhatsNew()
-            },
             onOpenOnboarding = {
                 // The sheet goes first: the onboarding is the whole screen and
                 // the reader lands back on the browser once it is done.
                 showSettings = false
+                onboardingStart = viewModel.onboardingChoices(ContentBlocking.settings.value)
+                onboardingOpening = OnboardingOpening.WELCOME
                 onboardingFromSettings = true
                 showOnboarding = true
             },
@@ -979,35 +1179,13 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
                         showsSourceInTitle = false,
                         onOpenUrl = { url, title ->
                             showBookmarksSheet = false
-                            openBrowser(url, title)
+                            openBrowser(url, title, savedLink = true)
                         },
                         onClose = { showBookmarksSheet = false },
                         modifier = Modifier.weight(1f),
                     )
                 }
             }
-        }
-    }
-
-    if (whatsNewVisible) {
-        WhatsNewSheet(onDismiss = { viewModel.dismissWhatsNew() })
-    }
-
-    // Asked once, in front of the first browser page the reader opens, however
-    // it opens — signed in or not, from the spaces or from the browser's own
-    // New Page. Back does nothing: Continue is the answer. The page that
-    // waited opens as soon as it is given.
-    if (!blockingAsked && (pendingPage != null || pages.waitsForBlockingAnswer)) {
-        Dialog(
-            onDismissRequest = {},
-            properties = DialogProperties(
-                dismissOnBackPress = false,
-                dismissOnClickOutside = false,
-                usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = false,
-            ),
-        ) {
-            ContentBlockingSetupScreen()
         }
     }
 }

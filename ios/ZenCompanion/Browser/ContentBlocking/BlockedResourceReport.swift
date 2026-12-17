@@ -10,12 +10,12 @@ import WebKit
 /// scripts can see neither of them.
 enum BlockedResourceReport {
     @MainActor static var world: WKContentWorld { .defaultClient }
-    static let handlerName = "zsyncResources"
+    static let handlerName = "taraResources"
 
     static let script = """
     (function () {
-      if (window.__zsyncResources) return;
-      Object.defineProperty(window, '__zsyncResources', { value: true });
+      if (window.__taraResources) return;
+      Object.defineProperty(window, '__taraResources', { value: true });
       var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.\(handlerName);
       if (!handler) return;
       var selector = 'script[src],img[src],iframe[src],source[src],video[src],audio[src],embed[src],' +
@@ -41,10 +41,32 @@ enum BlockedResourceReport {
           node.querySelectorAll(selector).forEach(function (el) { add(el.getAttribute('src') || el.getAttribute('href')); });
         }
       }
+      // Added nodes wait for a quiet moment instead of being scanned inside
+      // the mutation callback, where the scan would hold up the page's own
+      // rendering. A node inside one already waiting is covered by it, and a
+      // node removed before the drain is still scanned: the previous observer
+      // recorded it when it was added, and querySelectorAll reads detached
+      // subtrees too.
+      var pending = [], queued = new Set(), scanTimer = null;
+      function drain() {
+        scanTimer = null;
+        var nodes = pending;
+        pending = [];
+        queued.clear();
+        nodes.forEach(function (node) { scan(node); });
+      }
       new MutationObserver(function (records) {
         records.forEach(function (record) {
-          record.addedNodes.forEach(function (node) { if (node.nodeType === 1) scan(node); });
+          record.addedNodes.forEach(function (node) {
+            if (node.nodeType !== 1 || queued.has(node)) return;
+            for (var parent = node.parentNode; parent; parent = parent.parentNode) {
+              if (queued.has(parent)) return;
+            }
+            queued.add(node);
+            pending.push(node);
+          });
         });
+        if (pending.length && !scanTimer) scanTimer = setTimeout(drain, 100);
       }).observe(document, { childList: true, subtree: true });
       if (document.documentElement) scan(document.documentElement);
     })();

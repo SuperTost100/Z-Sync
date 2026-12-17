@@ -38,7 +38,10 @@ struct SettingsSheet: View {
     @Environment(\.colorScheme) private var scheme
     @State private var model = SettingsModel()
     @State private var isShowingSignOutConfirm: Bool = false
-    @State private var isShowingWhatsNew: Bool = false
+    @State private var isDefaultBrowser = DefaultBrowser().isKnownDefault()
+    /// The reader went to the system's Default Apps page from here.
+    @State private var choosingDefaultBrowser = false
+    @Environment(\.scenePhase) private var scenePhase
 
     private var access: SettingsAccess {
         SettingsAccess(isSignedIn: account != nil)
@@ -60,10 +63,14 @@ struct SettingsSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 20) {
+                    defaultBrowserRow
                     zenSyncRow
                     controlsCard
                     savedSection
                     browsingSection
+                    if SupporterStore.isAvailable {
+                        supportRow
+                    }
                     feedbackSection
                     aboutSection
                     footer
@@ -82,11 +89,12 @@ struct SettingsSheet: View {
                     }
                 }
             }
-            .sheet(isPresented: $isShowingWhatsNew) {
-                WhatsNewSheet(release: WhatsNewRelease.latest, scheme: scheme)
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
-            }
+        }
+        .onAppear { isDefaultBrowser = DefaultBrowser().current() }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active, choosingDefaultBrowser else { return }
+            choosingDefaultBrowser = false
+            isDefaultBrowser = DefaultBrowser().refresh()
         }
     }
 
@@ -218,6 +226,32 @@ struct SettingsSheet: View {
         }
     }
 
+    // MARK: Default browser
+
+    /// Opens the page in the Settings app where the default browser is picked.
+    /// Gone once Tara Browser is known to be the default, as on Android.
+    @ViewBuilder
+    private var defaultBrowserRow: some View {
+        if !isDefaultBrowser, let url = ExternalBrowser.defaultBrowserSettingsURL {
+            Button {
+                DefaultBrowser().willChoose()
+                choosingDefaultBrowser = true
+                UIApplication.shared.open(url)
+            } label: {
+                SettingsRow(
+                    title: "settings.default_browser",
+                    systemImage: "globe",
+                    scheme: scheme,
+                    subtitle: "settings.default_browser.subtitle \(AppBrand.name)"
+                ) {
+                    SettingsExternalMark(scheme: scheme)
+                }
+            }
+            .buttonStyle(PressedButtonStyle())
+            .groupedCard(scheme)
+        }
+    }
+
     // MARK: Zen Sync
 
     /// The account, its disclaimer and everything that syncs through it, one
@@ -239,6 +273,30 @@ struct SettingsSheet: View {
         .groupedCard(scheme)
     }
 
+    /// The not-affiliated note as a card of its own under the account, so it
+    /// reads as part of the page rather than as fine print.
+    private var disclaimerCard: some View {
+        HStack(alignment: .firstTextBaseline, spacing: ListRowMetrics.iconSpacing) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Palette.ink(scheme).opacity(0.6))
+                .frame(width: ListRowMetrics.iconWidth, alignment: .center)
+
+            // One line on purpose: a touch smaller and heavier than body text,
+            // and it shrinks a little rather than wrap.
+            Text("affiliation.disclaimer \(AppBrand.name)")
+                .zenFont(14, weight: .medium, design: .rounded)
+                .foregroundStyle(Palette.ink(scheme).opacity(0.75))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, ListRowMetrics.horizontalInset)
+        .padding(.vertical, 16)
+        .groupedCard(scheme)
+        .accessibilityElement(children: .combine)
+    }
+
     /// Signed out the page shows the existing sign-in entry where the account
     /// card sits; the synced rows stay away, so the account is the only thing
     /// to act on.
@@ -246,12 +304,7 @@ struct SettingsSheet: View {
         SettingsSubpage(title: "settings.zen_sync", scheme: scheme) {
             VStack(alignment: .leading, spacing: 8) {
                 accountCard
-
-                Text("home.disclaimer")
-                    .zenFont(12, design: .rounded)
-                    .foregroundStyle(Palette.ink(scheme).opacity(0.5))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 4)
+                disclaimerCard
             }
 
             if access.showsSaveKind, normalTabsCapability != .absent {
@@ -525,7 +578,7 @@ struct SettingsSheet: View {
         SettingsSection(title: "settings.browsing", scheme: scheme) {
             VStack(spacing: 0) {
                 NavigationLink {
-                    PrivacySettingsPage(scheme: scheme)
+                    PrivacySettingsPage(model: model, scheme: scheme)
                 } label: {
                     SettingsRow(
                         title: "settings.privacy_blocking",
@@ -596,19 +649,44 @@ struct SettingsSheet: View {
         }
     }
 
+    // MARK: Support
+
+    /// One row on the main page; tips and the supporter app icons live on
+    /// their own subpage. iOS 18 and later only (`SupporterStore.isAvailable`).
+    private var supportRow: some View {
+        SettingsSection(title: "Support", scheme: scheme) {
+            supportLink
+        }
+    }
+
+    private var supportLink: some View {
+        NavigationLink {
+            SupporterPage(scheme: scheme)
+        } label: {
+            SettingsRow(
+                title: "Support Tara Browser",
+                systemImage: "heart",
+                scheme: scheme,
+                subtitle: "Tips and supporter app icons"
+            ) {
+                SettingsChevron(scheme: scheme)
+            }
+        }
+        .buttonStyle(PressedButtonStyle())
+        .groupedCard(scheme)
+    }
+
     // MARK: About
 
     private var aboutSection: some View {
         SettingsSection(title: "settings.about", scheme: scheme) {
             VStack(spacing: 0) {
-                Button {
-                    isShowingWhatsNew = true
-                } label: {
+                // The release notes of every version, on GitHub.
+                Link(destination: Legal.changelogURL) {
                     SettingsRow(title: "settings.whats_new", systemImage: "sparkles", scheme: scheme) {
-                        SettingsChevron(scheme: scheme)
+                        SettingsExternalMark(scheme: scheme)
                     }
                 }
-                .buttonStyle(PressedButtonStyle())
 
                 SettingsHairline(scheme: scheme)
 
@@ -812,7 +890,10 @@ private struct EssentialsSettingsPage: View {
                 SettingsSection(title: "essentials.source", scheme: scheme) {
                     VStack(alignment: .leading, spacing: 8) {
                         sourceCard
-                        footnote(sourceFooter)
+                        // Only while the essentials come from Zen.
+                        if isSignedIn && source == .zen {
+                            footnote("affiliation.disclaimer \(AppBrand.name)")
+                        }
                     }
                 }
             }
@@ -964,11 +1045,6 @@ private struct EssentialsSettingsPage: View {
         }
     }
 
-    private var sourceFooter: LocalizedStringKey {
-        if !isSignedIn { return "essentials.source.footer_signed_out" }
-        return source == .custom ? "essentials.source.footer_custom" : "essentials.source.footer_zen \(AppBrand.name)"
-    }
-
     private func footnote(_ text: LocalizedStringKey) -> some View {
         Text(text)
             .zenFont(12, design: .rounded)
@@ -998,26 +1074,108 @@ private struct TabsSettingsPage: View {
             }
 
             SettingsSection(title: "settings.archive", scheme: scheme) {
-                SettingsRow(title: "settings.archive_after", systemImage: "clock", scheme: scheme) {
-                    Menu {
-                        ForEach(KeptPageLifetime.allCases) { lifetime in
-                            Button {
-                                model.keptPageLifetime = lifetime
-                            } label: {
-                                if model.keptPageLifetime == lifetime {
-                                    Label(lifetime.title, systemImage: "checkmark")
-                                } else {
-                                    Text(lifetime.title)
-                                }
-                            }
-                        }
-                    } label: {
-                        SettingsMenuValue(text: model.keptPageLifetime.title, scheme: scheme)
-                    }
-                }
-                .groupedCard(scheme)
+                KeptPageLifetimeCard(lifetime: $model.keptPageLifetime, scheme: scheme)
+            }
+
+            SettingsSection(title: "settings.private_tabs", scheme: scheme) {
+                PrivateTabLockRows(scheme: scheme)
+                    .groupedCard(scheme)
             }
         }
+    }
+}
+
+/// "Archive inactive tabs" with its menu, in its card: Settings → Tabs and the
+/// top of the archive show this one view, so both look and read the same.
+struct KeptPageLifetimeCard: View {
+    @Binding var lifetime: KeptPageLifetime
+    let scheme: ColorScheme
+
+    var body: some View {
+        // The whole row opens the menu, as on Android, not only its value.
+        Menu {
+            ForEach(KeptPageLifetime.allCases) { option in
+                Button {
+                    lifetime = option
+                } label: {
+                    if lifetime == option {
+                        Label(option.title, systemImage: "checkmark")
+                    } else {
+                        Text(option.title)
+                    }
+                }
+            }
+        } label: {
+            SettingsRow(title: "settings.archive_after", systemImage: "clock", scheme: scheme) {
+                SettingsMenuValue(text: lifetime.shortTitle, scheme: scheme)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .groupedCard(scheme)
+    }
+}
+
+/// "Lock with Face ID". Off until turned on here: only that tap lets the
+/// system ask whether Tara Browser may use Face ID, and the switch moves once the
+/// check has passed. Turning it off asks again.
+private struct PrivateTabLockRows: View {
+    let scheme: ColorScheme
+    @State private var lock = PrivateTabLock.shared
+
+    var body: some View {
+        VStack(spacing: 0) {
+            PrivateTabLockRow(scheme: scheme)
+            // Only with the lock on: whether Face ID comes up by itself.
+            if lock.isEnabled {
+                SettingsHairline(scheme: scheme)
+                SettingsToggleRow(
+                    title: "settings.unlock_private_tabs_manually",
+                    systemImage: "hand.tap",
+                    scheme: scheme,
+                    subtitle: "settings.unlock_private_tabs_manually.subtitle \(lock.methodName)",
+                    isOn: Binding(
+                        get: { lock.unlocksManually },
+                        set: { lock.setUnlocksManually($0) }
+                    )
+                )
+            }
+        }
+    }
+}
+
+private struct PrivateTabLockRow: View {
+    let scheme: ColorScheme
+    @State private var lock = PrivateTabLock.shared
+    /// The switch as shown, ahead of the check while it runs.
+    @State private var pending: Bool?
+
+    var body: some View {
+        let method = lock.methodName
+        // Without a passcode it cannot be turned on; turned on before the
+        // passcode was removed, it can still be turned off.
+        let canCheck = lock.isAvailable
+        let available = canCheck || lock.isEnabled
+        SettingsToggleRow(
+            title: "settings.lock_private_tabs \(method)",
+            systemImage: "lock",
+            scheme: scheme,
+            subtitle: canCheck
+                ? "settings.lock_private_tabs.subtitle \(method)"
+                : "settings.lock_private_tabs.unavailable",
+            isOn: Binding(
+                get: { pending ?? lock.isEnabled },
+                set: { on in
+                    guard pending == nil else { return }
+                    pending = on
+                    Task {
+                        await lock.setEnabled(on)
+                        pending = nil
+                    }
+                }
+            )
+        )
+        .disabled(!available)
     }
 }
 
@@ -1106,16 +1264,6 @@ private struct GlobalSiteSettingsPage: View {
 
             SettingsSection(title: "settings.links", scheme: scheme) {
                 VStack(spacing: 0) {
-                    SettingsToggleRow(
-                        title: "settings.ask_before_apps",
-                        systemImage: "square.grid.2x2",
-                        scheme: scheme,
-                        subtitle: "settings.ask_before_apps.subtitle",
-                        isOn: $model.askBeforeOpeningApps
-                    )
-
-                    SettingsHairline(scheme: scheme)
-
                     SettingsToggleRow(
                         title: "settings.link_previews",
                         systemImage: "eye",
@@ -1298,15 +1446,31 @@ private struct TranslationLanguageOption: Identifiable, Equatable {
     var id: String { code }
 }
 
-/// Privacy & Blocking: the blocking switches for every site. Clearing what
+/// Privacy & Blocking: HTTPS-only mode and the blocking switches for every site. Clearing what
 /// websites stored lives on Global Site Settings.
 private struct PrivacySettingsPage: View {
+    @Bindable var model: SettingsModel
     let scheme: ColorScheme
 
     var body: some View {
         SettingsSubpage(title: "settings.privacy_blocking", scheme: scheme) {
             SettingsSection(title: "settings.blocking", scheme: scheme) {
-                ContentBlockingSettingsView(scheme: scheme)
+                ContentBlockingSettingsView(scheme: scheme) {
+                    SettingsSubpage(title: "blocking.regional", scheme: scheme) {
+                        RegionalFiltersList(scheme: scheme)
+                    }
+                }
+            }
+
+            SettingsSection(title: "settings.connection", scheme: scheme) {
+                SettingsToggleRow(
+                    title: "settings.https_only",
+                    systemImage: "lock",
+                    scheme: scheme,
+                    subtitle: "settings.https_only.subtitle",
+                    isOn: $model.httpsOnly
+                )
+                .groupedCard(scheme)
             }
         }
     }
@@ -1465,14 +1629,47 @@ private struct BookmarksSettingsPage: View {
                     )
                     .disabled(!isSignedIn)
                     .opacity(isSignedIn ? 1 : 0.5)
+
+                    // Only while Zen's bookmarks are actually in use.
+                    if isSignedIn && model.bookmarksZenEnabled {
+                        SettingsHairline(scheme: scheme)
+
+                        SettingsToggleRow(
+                            title: "bookmarks.zen_toolbar_only_title",
+                            systemImage: "menubar.rectangle",
+                            scheme: scheme,
+                            subtitle: "bookmarks.zen_toolbar_only_subtitle",
+                            isOn: $model.bookmarksZenToolbarOnly
+                        )
+                    }
                 }
                 .groupedCard(scheme)
 
-                if !isSignedIn {
-                    note("bookmarks.zen_signed_out")
+                // Only while Zen's bookmarks are actually in use.
+                if isSignedIn && model.bookmarksZenEnabled {
+                    note("affiliation.disclaimer \(AppBrand.name)")
                 }
-                note("bookmarks.sources_footer")
             }
+
+            // Last on the page: most people need it once, if ever.
+            if BrowserImportTransfer.isAvailable {
+                Button { BrowserImportTransfer.start() } label: {
+                    SettingsRow(
+                        title: "import.title",
+                        systemImage: "square.and.arrow.down",
+                        scheme: scheme,
+                        subtitle: "import.subtitle"
+                    ) {
+                        SettingsChevron(scheme: scheme)
+                    }
+                }
+                .buttonStyle(PressedButtonStyle())
+                .groupedCard(scheme)
+            }
+        }
+        // An import switches the app's own bookmarks on under this page.
+        .onReceive(NotificationCenter.default.publisher(for: .bookmarksDidChange)) { _ in
+            model.reloadCustomBookmarksSwitch()
         }
     }
 

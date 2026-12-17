@@ -6,6 +6,7 @@ import de.kjell.zencompanion.R
 import de.kjell.zencompanion.data.BookmarkDestination
 import de.kjell.zencompanion.data.BookmarksSource
 import de.kjell.zencompanion.sync.BookmarkNode
+import de.kjell.zencompanion.sync.ZEN_BOOKMARK_ROOT_TITLES
 import de.kjell.zencompanion.sync.BookmarkNodeKind
 
 /**
@@ -18,17 +19,17 @@ internal object BookmarkDestinationNames {
     /** One folder a bookmark can go into, with its nesting depth. */
     data class FolderEntry(val id: String, val name: String, val depth: Int)
 
-    /** "Z-Sync Bookmarks" (the app's name, `R.string.app_name`) or "Zen Bookmarks". */
+    /** "Tara Bookmarks" (the app's name, `R.string.launcher_label`) or "Zen Bookmarks". */
     @Composable
     fun sourceTitle(source: BookmarksSource): String = when (source) {
-        BookmarksSource.LOCAL -> stringResource(R.string.bookmarks_app_title, stringResource(R.string.app_name))
+        BookmarksSource.LOCAL -> stringResource(R.string.bookmarks_app_title, stringResource(R.string.launcher_label))
         BookmarksSource.ZEN -> stringResource(R.string.bookmarks_zen_title)
     }
 
-    /** "Z-Sync" (the app's name) or "Zen". */
+    /** "Tara" (the app's name) or "Zen". */
     @Composable
     fun shortTitle(source: BookmarksSource): String = when (source) {
-        BookmarksSource.LOCAL -> stringResource(R.string.app_name)
+        BookmarksSource.LOCAL -> stringResource(R.string.launcher_label)
         BookmarksSource.ZEN -> stringResource(R.string.bookmarks_zen_short)
     }
 
@@ -67,7 +68,7 @@ internal object BookmarkDestinationNames {
     /**
      * The pill's text: the source at its root, its folder otherwise. The
      * source leads only when more than one source is on. [compact] names a
-     * source at its root "Z-Sync" or "Zen", for a row that already says
+     * source at its root "Tara" or "Zen", for a row that already says
      * "Bookmarks".
      */
     @Composable
@@ -87,6 +88,7 @@ internal object BookmarkDestinationNames {
         val folder = trees[destination.source]
             ?.let { BookmarksModel.node(it, folderId) }
             ?.title?.trim()?.ifEmpty { null }
+            ?: ZEN_BOOKMARK_ROOT_TITLES[folderId]?.takeIf { destination.source == BookmarksSource.ZEN }
             ?: folderFallback
         // The compact pill names only the folder: its icon says "folder",
         // and the menu names the source.

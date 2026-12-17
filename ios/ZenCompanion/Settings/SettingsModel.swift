@@ -125,6 +125,12 @@ enum LaunchDestination: String, CaseIterable, Identifiable, Equatable {
         }
         return .tabs
     }
+    /// Saves the choice; the older "Open into search" key is folded into it.
+    @MainActor
+    func store(in preferences: PreferencesStoring) {
+        preferences.setString(rawValue, PreferenceKeys.launchDestination, scope: .standard)
+        preferences.remove(PreferenceKeys.openIntoSearch, scope: .standard)
+    }
 }
 
 /// Preferences state owner for `SettingsSheet`: persistence for the browsing,
@@ -180,12 +186,28 @@ final class SettingsModel {
         }
     }
 
+    /// Follows a change made outside the settings, such as an import.
+    func reloadCustomBookmarksSwitch() {
+        bookmarksCustomEnabled = Self.loadBookmarkSwitch(.local, preferences)
+    }
+
     /// The Zen (Firefox Sync) bookmarks: off by default, and only effective
     /// while signed in. The switch is kept on sign-out.
     var bookmarksZenEnabled: Bool {
         didSet {
             guard bookmarksZenEnabled != oldValue else { return }
             persistBookmarkSwitch(.zen, bookmarksZenEnabled)
+        }
+    }
+
+    /// The Zen bookmarks page lists only the Bookmarks Toolbar's contents and
+    /// hides the Bookmarks Menu and the other roots. Off by default.
+    var bookmarksZenToolbarOnly: Bool {
+        didSet {
+            guard bookmarksZenToolbarOnly != oldValue else { return }
+            preferences.setBool(bookmarksZenToolbarOnly, BookmarksSaving.zenToolbarOnlyKey, scope: .appGroup)
+            preferences.setBool(bookmarksZenToolbarOnly, BookmarksSaving.zenToolbarOnlyKey, scope: .standard)
+            BookmarksSaving.notifyChanged()
         }
     }
 
@@ -203,23 +225,21 @@ final class SettingsModel {
     var launchDestination: LaunchDestination {
         didSet {
             guard launchDestination != oldValue else { return }
-            preferences.setString(launchDestination.rawValue, PreferenceKeys.launchDestination, scope: .standard)
-            preferences.remove(PreferenceKeys.openIntoSearch, scope: .standard)
+            launchDestination.store(in: preferences)
         }
     }
 
-    /// A tapped link to an app's site opens that app at once (iOS's own
-    /// universal links), unless this is on: then the link stays in the
-    /// browser and a known app is offered. Off by default; read by
-    /// `MiniBrowserModel`.
-    var askBeforeOpeningApps: Bool {
-        didSet { preferences.setBool(askBeforeOpeningApps, PreferenceKeys.askBeforeOpeningApps, scope: .standard) }
+    /// A page on `http://` is loaded over `https://` instead, and a site with
+    /// no HTTPS is only opened after the reader says so. Off by default; read
+    /// by `MiniBrowserModel`.
+    var httpsOnly: Bool {
+        didSet { preferences.setBool(httpsOnly, PreferenceKeys.httpsOnly, scope: .standard) }
     }
 
     /// How long an open page stays once it was last used. A month by default;
     /// read by `OpenPagesStore`.
     var keptPageLifetime: KeptPageLifetime {
-        didSet { preferences.setString(keptPageLifetime.rawValue, PreferenceKeys.keptPageLifetime, scope: .standard) }
+        didSet { keptPageLifetime.store(in: preferences) }
     }
 
     /// Show every page in the mini-browser dark, unless it has a dark look of
@@ -334,9 +354,12 @@ final class SettingsModel {
         self.saveKind = Self.loadSaveKind(preferences)
         self.bookmarksCustomEnabled = Self.loadBookmarkSwitch(.local, preferences)
         self.bookmarksZenEnabled = Self.loadBookmarkSwitch(.zen, preferences)
+        self.bookmarksZenToolbarOnly = preferences.hasObject(BookmarksSaving.zenToolbarOnlyKey, scope: .appGroup)
+            ? preferences.bool(BookmarksSaving.zenToolbarOnlyKey, scope: .appGroup)
+            : preferences.bool(BookmarksSaving.zenToolbarOnlyKey, scope: .standard)
         self.peekSpaceTabs = preferences.bool(PreferenceKeys.peekSpaceTabs, scope: .standard)
         self.launchDestination = LaunchDestination.stored(in: preferences)
-        self.askBeforeOpeningApps = preferences.bool(PreferenceKeys.askBeforeOpeningApps, scope: .standard)
+        self.httpsOnly = preferences.bool(PreferenceKeys.httpsOnly, scope: .standard)
         self.keptPageLifetime = KeptPageLifetime.stored(in: preferences)
         self.forceDark = preferences.bool(PreferenceKeys.forceDark, scope: .standard)
         self.forceDarkSchedule = ForceDarkSchedule.stored(in: preferences)

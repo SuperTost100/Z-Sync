@@ -74,28 +74,59 @@ final class OpenPage: Identifiable {
 
 /// How long a page stays once the user has left it. A month by default.
 enum KeptPageLifetime: String, CaseIterable, Identifiable {
-    case never
+    case twelveHours = "twelve_hours"
     case day
+    case threeDays = "three_days"
     case week
     case month
+    case never
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .never: return String(localized: "settings.kept_lifetime.never")
-        case .day: return String(localized: "settings.kept_lifetime.day")
+        case .twelveHours: return String(localized: "settings.kept_lifetime.twelve_hours")
+        case .day: return String(localized: "settings.kept_lifetime.twenty_four_hours")
+        case .threeDays: return String(localized: "settings.kept_lifetime.three_days")
         case .week: return String(localized: "settings.kept_lifetime.week")
         case .month: return String(localized: "settings.kept_lifetime.month")
+        case .never: return String(localized: "settings.kept_lifetime.never")
         }
     }
 
     var interval: TimeInterval? {
         switch self {
-        case .never: return nil
+        case .twelveHours: return 43_200
         case .day: return 86_400
+        case .threeDays: return 3 * 86_400
         case .week: return 7 * 86_400
         case .month: return 30 * 86_400
+        case .never: return nil
+        }
+    }
+
+    /// The value beside "Archive inactive tabs": the menu's choice without its
+    /// "After", so the row stays on one line at every width.
+    var shortTitle: String {
+        switch self {
+        case .twelveHours: return String(localized: "settings.kept_lifetime_short.twelve_hours")
+        case .day: return String(localized: "settings.kept_lifetime_short.twenty_four_hours")
+        case .threeDays: return String(localized: "settings.kept_lifetime_short.three_days")
+        case .week: return String(localized: "settings.kept_lifetime_short.week")
+        case .month: return String(localized: "settings.kept_lifetime_short.month")
+        case .never: return String(localized: "settings.kept_lifetime.never")
+        }
+    }
+
+    /// The archive's note under its lifetime row: what lands there, and when.
+    var archiveFooter: String {
+        switch self {
+        case .twelveHours: return String(localized: "archive.footer.twelve_hours")
+        case .day: return String(localized: "archive.footer.twenty_four_hours")
+        case .threeDays: return String(localized: "archive.footer.three_days")
+        case .week: return String(localized: "archive.footer.week")
+        case .month: return String(localized: "archive.footer.month")
+        case .never: return String(localized: "archive.footer.never")
         }
     }
 
@@ -103,6 +134,11 @@ enum KeptPageLifetime: String, CaseIterable, Identifiable {
     static func stored(in preferences: PreferencesStoring) -> KeptPageLifetime {
         preferences.string(PreferenceKeys.keptPageLifetime, scope: .standard)
             .flatMap(KeptPageLifetime.init(rawValue:)) ?? .month
+    }
+
+    @MainActor
+    func store(in preferences: PreferencesStoring) {
+        preferences.setString(rawValue, PreferenceKeys.keptPageLifetime, scope: .standard)
     }
 }
 
@@ -181,6 +217,9 @@ final class OpenPagesStore: MiniBrowserPageHost {
     private(set) var pages: [OpenPage] = []
     /// The page on screen; nil while the browser is closed.
     private(set) var activeID: String?
+    /// A sheet that came up on its own covers the browser: the address field
+    /// gives up the keyboard, but its search stays open and goes on after.
+    var holdsAddressKeyboard = false
 
     /// A tab from a space, floating over the spaces instead of opening: not a
     /// page yet. It never enters `pages`, is never saved and keeps out of the
@@ -539,6 +578,10 @@ final class OpenPagesStore: MiniBrowserPageHost {
         guard page.model.webView == nil else { return }
         page.model.wake(history: page.history ?? storedHistory(of: page), onScreen: onScreen)
         page.history = nil
+        // A locked private page loads behind its cover, without a sound.
+        if PrivateTabLock.shared.isLocked(page: page.model.privateLockID) {
+            page.model.webView?.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+        }
     }
 
     /// Wakes the pages either side of the active one, so they can follow the
@@ -551,6 +594,48 @@ final class OpenPagesStore: MiniBrowserPageHost {
             Task { await loadShot(of: page) }
             wake(page, onScreen: false)
         }
+    }
+
+    /// The private tabs locked: their sound and video stop and cannot start
+    /// again until Face ID opens the tab. One that had any media goes to
+    /// sleep, so the system's media controls forget the site as well.
+    private func silenceLockedPrivatePages() {
+        let lock = PrivateTabLock.shared
+        for page in pages where lock.isLocked(page: page.model.privateLockID) {
+            guard let webView = page.model.webView else { continue }
+            Self.silence(webView)
+            Task { @MainActor [weak self] in
+                // Paused or suspended still reads as media: any at all put
+                // the site into the system's media controls.
+                let state = await webView.requestMediaPlaybackState()
+                guard let self, state != .none, page.model.webView === webView,
+                      lock.isLocked(page: page.model.privateLockID) else { return }
+                self.putToSleep(page)
+            }
+        }
+        // A link's preview over a private page shares its data, and its sound.
+        if let peek, lock.isLocked(page: peek.privateLockID), let webView = peek.webView {
+            Self.silence(webView)
+        }
+    }
+
+    private static func silence(_ webView: WKWebView) {
+        webView.pauseAllMediaPlayback(completionHandler: nil)
+        webView.closeAllMediaPresentations(completionHandler: nil)
+        webView.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+    }
+
+    /// The lock was turned off: the media it suspended may play again.
+    private func releasePrivatePages() {
+        for page in pages where page.model.isPrivate {
+            page.model.webView?.setAllMediaPlaybackSuspended(false, completionHandler: nil)
+        }
+    }
+
+    /// Face ID opened this private tab: asleep, it wakes; its media may play.
+    func privatePageUnlocked(_ page: OpenPage) {
+        wake(page, onScreen: page.id == activeID)
+        page.model.webView?.setAllMediaPlaybackSuspended(false, completionHandler: nil)
     }
 
     private func putToSleep(_ page: OpenPage) {
@@ -996,6 +1081,20 @@ final class OpenPagesStore: MiniBrowserPageHost {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.didEnterBackground() }
+        })
+        observers.append(center.addObserver(
+            forName: PrivateTabLock.didLock,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.silenceLockedPrivatePages() }
+        })
+        observers.append(center.addObserver(
+            forName: PrivateTabLock.didTurnOff,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.releasePrivatePages() }
         })
         observers.append(center.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,

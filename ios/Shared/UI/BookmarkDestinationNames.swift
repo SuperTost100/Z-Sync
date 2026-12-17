@@ -6,7 +6,7 @@ import UIKit
 ///
 /// Android port: `BookmarkDestinationNames` in `ui/bookmarks/BookmarkDestinations.kt`.
 enum BookmarkDestinationNames {
-    /// "Z-Sync Bookmarks" (the app's name, `AppBrand.name`) or "Zen Bookmarks".
+    /// "Tara Bookmarks" (the app's name, `AppBrand.name`) or "Zen Bookmarks".
     static func sourceTitle(_ source: BookmarksSource) -> String {
         switch source {
         case .local: return String(localized: "bookmarks.app_title \(AppBrand.name)")
@@ -62,7 +62,7 @@ enum BookmarkDestinationNames {
 
     /// The pill's text: the source at its root, its folder otherwise. The
     /// source leads only when more than one source is on. `compact` names a
-    /// source at its root "Custom" or "Zen", for a row that already says
+    /// source at its root "Tara" or "Zen", for a row that already says
     /// "Bookmarks".
     static func title(
         for destination: BookmarkDestination,
@@ -76,14 +76,16 @@ enum BookmarkDestinationNames {
         guard let folderId = destination.folderId else { return source }
         let folder = trees[destination.source]?
             .lazy.compactMap { $0.node(withID: folderId) }.first
-            .map(folderName) ?? String(localized: "bookmarks.untitled_folder")
+            .map(folderName)
+            ?? (destination.source == .zen ? ZenBookmarksTree.rootTitles[folderId] : nil)
+            ?? String(localized: "bookmarks.untitled_folder")
         // The compact pill names only the folder: its icon says "folder", and
         // the menu names the source.
         guard showsSource, !compact else { return folder }
         return "\(shortTitle(destination.source)) · \(folder)"
     }
 
-    /// "Z-Sync" (`AppBrand.name`) or "Zen".
+    /// "Tara" (`AppBrand.name`) or "Zen".
     static func shortTitle(_ source: BookmarksSource) -> String {
         switch source {
         case .local: return AppBrand.name

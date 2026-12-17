@@ -3,7 +3,6 @@ package de.kjell.zencompanion.ui.screens
 import android.content.Context
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -29,6 +28,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -36,7 +36,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Close
@@ -75,7 +74,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
@@ -83,7 +81,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -106,7 +103,6 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -136,6 +132,9 @@ import de.kjell.zencompanion.ui.bookmarks.BookmarksUiState
 import de.kjell.zencompanion.ui.bookmarks.bookmarksPageTitle
 import de.kjell.zencompanion.ui.components.BookmarkSourceIcon
 import de.kjell.zencompanion.ui.components.Favicon
+import de.kjell.zencompanion.ui.components.ZenFolderSidebarIcon
+import de.kjell.zencompanion.ui.motion.DampingFolderBody
+import de.kjell.zencompanion.ui.motion.StiffnessFolderBody
 import de.kjell.zencompanion.ui.theme.LocalZenColors
 import de.kjell.zencompanion.ui.theme.rememberAnchoredMenuPositionProvider
 import de.kjell.zencompanion.ui.theme.ZenEmptyState
@@ -143,6 +142,7 @@ import de.kjell.zencompanion.ui.theme.ZenMenu
 import de.kjell.zencompanion.ui.theme.ZenMenuGroup
 import de.kjell.zencompanion.ui.theme.ZenMenuItem
 import de.kjell.zencompanion.ui.theme.rowTitleMaxLines
+import de.kjell.zencompanion.util.Haptics
 import de.kjell.zencompanion.ui.theme.zenMenuItemColors
 import de.kjell.zencompanion.ui.theme.zenSelectedListItemColors
 import kotlinx.coroutines.delay
@@ -155,6 +155,16 @@ private val RowPadding = 12.dp
 private val LevelIndent = 14.dp
 private val OuterCardCorner = 18.dp
 private val InnerCardCorner = 14.dp
+/** How far each nested card stays in from its parent card's right edge. */
+private val CardTrailingStep = 8.dp
+/** Air under a card's last row, so an outer card always reaches past the card inside it. */
+private val CardBottom = 6.dp
+
+/**
+ * How far a card of [level] reaches above its folder's row; twice that is
+ * left free under it, so the next card has room to reach up.
+ */
+private fun cardMargin(level: Int) = if (level == 0) 4.dp else 2.dp
 
 private val RowHeight = 46.dp
 private val RowCorner = 14.dp
@@ -165,6 +175,15 @@ private val IconGap = 13.dp
 private val DragStartDistance = 10.dp
 /** How long a finger rests on a closed folder before it opens under the drag. */
 private const val HoverOpenMillis = 700L
+/**
+ * The spring a folder's rows open and close on, and the rows below move on:
+ * the same one a folder in a space opens its body with.
+ */
+private fun <T> folderBodySpring() = spring<T>(
+    dampingRatio = DampingFolderBody,
+    stiffness = StiffnessFolderBody,
+)
+
 /** The lifted row sits a touch smaller than the one it will take. */
 private const val DraggedScale = 0.96f
 /** How close to the list's top or bottom edge a drag starts scrolling it. */
@@ -381,13 +400,22 @@ internal fun BookmarksPage(
                         contentPadding = PaddingValues(
                             start = SideMargin,
                             end = SideMargin,
-                            top = 2.dp,
+                            // Room for a top-level card, which reaches a
+                            // little above its row, when the first folder is open.
+                            top = 4.dp,
                             bottom = 16.dp,
                         ),
                         userScrollEnabled = draggedKey == null,
                     ) {
                         items(items = state.rows, key = { it.key.listKey }) { row ->
                             BookmarkListRow(
+                                // Rows slide in and out of an opening folder
+                                // and the ones below follow, like a folder in a space.
+                                modifier = Modifier.animateItem(
+                                    fadeInSpec = folderBodySpring(),
+                                    placementSpec = folderBodySpring(),
+                                    fadeOutSpec = folderBodySpring(),
+                                ),
                                 row = row,
                                 state = state,
                                 folderFallback = folderFallback,
@@ -400,7 +428,10 @@ internal fun BookmarksPage(
                                 onGapGone = { zone -> gapBounds.remove(row.key to zone) },
                                 onTap = {
                                     when (row.kind) {
-                                        BookmarkRowKind.FOLDER -> holder.toggleExpanded(row.id)
+                                        BookmarkRowKind.FOLDER -> {
+                                            Haptics.perform(context, Haptics.Kind.SELECTION)
+                                            holder.toggleExpanded(row.id)
+                                        }
                                         BookmarkRowKind.BOOKMARK -> onOpenUrl(
                                             row.url.orEmpty(),
                                             row.title.ifBlank { null },
@@ -633,6 +664,7 @@ private fun BookmarksHeader(
  */
 @Composable
 private fun BookmarkListRow(
+    modifier: Modifier = Modifier,
     row: BookmarkRow,
     state: BookmarksUiState,
     folderFallback: String,
@@ -695,18 +727,26 @@ private fun BookmarkListRow(
     val zenColors = LocalZenColors.current
     val groupFill = ink.copy(alpha = if (zenColors.isDark) 0.07f else 0.05f)
     val hairline = ink.copy(alpha = 0.10f)
-    val chevronTurn by animateFloatAsState(if (row.expanded) 90f else 0f, label = "folderChevron")
     val heldScale by animateFloatAsState(
         targetValue = if (isHeld) DraggedScale else 1f,
         animationSpec = spring(stiffness = 700f),
         label = "rowHoldScale",
     )
     val rowShape = RoundedCornerShape(RowCorner)
-    // The group a row sits in steps in from the row's own left edge; the
-    // innermost one bounds the drop highlight and the separator line.
+    // Where the row's content starts and ends: the separator line and the
+    // drop lines run between these.
     val innerInset = with(density) { (RowPadding + LevelIndent * row.depth).toPx() }
-    val topPad = if (row.groups.any { it.top }) 4.dp else 0.dp
-    val bottomPad = if (row.groups.any { it.bottom }) 4.dp else 0.dp
+    val innerEndInset = with(density) { (RowPadding + CardTrailingStep * row.depth).toPx() }
+    // The card the row sits on (its own while it is an open folder) bounds
+    // its press, drop and focus highlight; a top-level row spans the list.
+    val cardLevel = if (isFolder && row.expanded) row.depth else row.depth - 1
+    val highlightStart = if (cardLevel < 0) 0.dp else LevelIndent * cardLevel
+    val highlightEnd = if (cardLevel < 0) 0.dp else CardTrailingStep * cardLevel
+    // Under a card's last row: its air, then room outside it, for every card
+    // that ends here.
+    val bottomPad = row.groups.foldIndexed(0.dp) { level, sum, edge ->
+        if (edge.bottom) sum + CardBottom + cardMargin(level) * 2 else sum
+    }
     val separatorLabel = stringResource(R.string.bookmarks_separator)
 
     DisposableEffect(row.key) {
@@ -720,7 +760,7 @@ private fun BookmarkListRow(
     }
 
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .onGloballyPositioned {
                 coordinates[0] = it
@@ -729,20 +769,33 @@ private fun BookmarkListRow(
                 scaleX = heldScale
                 scaleY = heldScale
             }
-            .clip(rowShape)
             .drawBehind {
-                // Each open folder around the row, outermost first: a card
-                // that rounds only at its first and last row.
+                // Each card the row sits on, outermost first, rounded only at
+                // its folder's row and its last row. A card reaches a little
+                // above its folder's row, so the row stays put as it opens.
+                var outside = 0.dp
                 row.groups.forEachIndexed { level, edge ->
-                    val inset = (RowPadding + LevelIndent * level).toPx()
                     val radius = CornerRadius(
                         (if (level == 0) OuterCardCorner else InnerCardCorner).toPx(),
                     )
                     val square = CornerRadius.Zero
+                    val top = if (edge.top) -cardMargin(level).toPx() else 0f
+                    // Outer cards ending here sit below this one.
+                    val bottom = if (edge.bottom) {
+                        size.height - (outside + cardMargin(level) * 2).toPx()
+                    } else {
+                        size.height
+                    }
+                    if (edge.bottom) outside += CardBottom + cardMargin(level) * 2
                     val path = Path().apply {
                         addRoundRect(
                             RoundRect(
-                                rect = Rect(inset, 0f, size.width - inset, size.height),
+                                rect = Rect(
+                                    (LevelIndent * level).toPx(),
+                                    top,
+                                    size.width - (CardTrailingStep * level).toPx(),
+                                    bottom,
+                                ),
                                 topLeft = if (edge.top) radius else square,
                                 topRight = if (edge.top) radius else square,
                                 bottomRight = if (edge.bottom) radius else square,
@@ -757,30 +810,30 @@ private fun BookmarkListRow(
                     drawLine(
                         color = hairline,
                         start = Offset(innerInset + IconSize.toPx() + IconGap.toPx(), y),
-                        end = Offset(size.width - innerInset, y),
+                        end = Offset(size.width - innerEndInset, y),
                         strokeWidth = 1f,
                     )
                 }
                 when (dropZone) {
                     BookmarkDropZone.INTO -> drawRoundRect(
                         color = accent.copy(alpha = 0.16f),
-                        topLeft = Offset(innerInset + 2.dp.toPx(), topPad.toPx()),
+                        topLeft = Offset(highlightStart.toPx(), 0f),
                         size = Size(
-                            size.width - 2 * (innerInset + 2.dp.toPx()),
-                            size.height - topPad.toPx() - bottomPad.toPx(),
+                            size.width - (highlightStart + highlightEnd).toPx(),
+                            size.height - bottomPad.toPx(),
                         ),
                         cornerRadius = CornerRadius(RowCorner.toPx()),
                     )
                     BookmarkDropZone.BEFORE, BookmarkDropZone.AFTER -> {
                         val y = if (dropZone == BookmarkDropZone.BEFORE) {
-                            topPad.toPx() + 1.dp.toPx()
+                            1.dp.toPx()
                         } else {
                             size.height - bottomPad.toPx() - 1.dp.toPx()
                         }
                         drawLine(
                             color = accent,
                             start = Offset(innerInset, y),
-                            end = Offset(size.width - innerInset, y),
+                            end = Offset(size.width - innerEndInset, y),
                             strokeWidth = 2.5.dp.toPx(),
                         )
                     }
@@ -789,17 +842,16 @@ private fun BookmarkListRow(
                 if (focused) {
                     drawRoundRect(
                         color = accent,
-                        topLeft = Offset(innerInset + 1.dp.toPx(), topPad.toPx() + 1.dp.toPx()),
+                        topLeft = Offset((highlightStart + 1.dp).toPx(), 1.dp.toPx()),
                         size = Size(
-                            size.width - 2 * (innerInset + 1.dp.toPx()),
-                            size.height - topPad.toPx() - bottomPad.toPx() - 2.dp.toPx(),
+                            size.width - (highlightStart + highlightEnd + 2.dp).toPx(),
+                            size.height - bottomPad.toPx() - 2.dp.toPx(),
                         ),
                         cornerRadius = CornerRadius(RowCorner.toPx()),
                         style = Stroke(width = 1.5.dp.toPx()),
                     )
                 }
             }
-            .indication(interaction, ripple(color = ink))
             .alpha(if (isDragged) 0.35f else 1f)
             .onKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
@@ -891,14 +943,24 @@ private fun BookmarkListRow(
         Box(
             Modifier
                 .onGloballyPositioned { onPositioned(it.boundsInRoot()) }
-                .padding(top = topPad, bottom = bottomPad),
+                .padding(bottom = bottomPad),
         ) {
+            // The press ripple covers only the row itself, on the card it
+            // sits on. A folder has none: its card answers the tap.
+            if (!isFolder) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .padding(start = highlightStart, end = highlightEnd)
+                        .clip(rowShape)
+                        .indication(interaction, ripple(color = ink)),
+                )
+            }
             when (row.kind) {
                 BookmarkRowKind.SEPARATOR -> SeparatorRow(row.depth)
                 else -> BookmarkRowContent(
                     row = row,
                     folderFallback = folderFallback,
-                    chevronTurn = chevronTurn,
                 )
             }
         }
@@ -1023,7 +1085,7 @@ private fun DropGap(depth: Int, onGone: () -> Unit, onBounds: (Rect) -> Unit) {
             .onGloballyPositioned { onBounds(it.boundsInRoot()) }
             .padding(
                 start = RowPadding + LevelIndent * depth,
-                end = RowPadding,
+                end = RowPadding + CardTrailingStep * depth,
             )
             .padding(vertical = 3.dp),
     ) {
@@ -1050,12 +1112,11 @@ private fun SeparatorRow(depth: Int) {
     )
 }
 
-/** The page's title as one row's icon, name and chevron. */
+/** The page's title as one row's icon and name. */
 @Composable
 private fun BookmarkRowContent(
     row: BookmarkRow,
     folderFallback: String,
-    chevronTurn: Float,
     depth: Int = row.depth,
 ) {
     val isFolder = row.kind == BookmarkRowKind.FOLDER
@@ -1066,7 +1127,7 @@ private fun BookmarkRowContent(
             .height(RowHeight)
             .padding(
                 start = RowPadding + LevelIndent * depth,
-                end = RowPadding + 4.dp,
+                end = RowPadding + 4.dp + CardTrailingStep * depth,
             ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1081,28 +1142,20 @@ private fun BookmarkRowContent(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-        if (isFolder) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                modifier = Modifier
-                    .size(18.dp)
-                    .rotate(chevronTurn),
-            )
-        }
     }
 }
 
 @Composable
 private fun BookmarkRowIcon(row: BookmarkRow) {
     if (row.kind == BookmarkRowKind.FOLDER) {
-        Image(
-            painter = painterResource(R.drawable.ic_folder),
-            contentDescription = null,
-            colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.onSurfaceVariant),
-            modifier = Modifier.size(IconSize),
-        )
+        // The folder of a space, folding open with the row. Its 28dp art is
+        // centred in the icon slot, so the title stays where it was.
+        Box(Modifier.size(IconSize), contentAlignment = Alignment.Center) {
+            ZenFolderSidebarIcon(
+                isExpanded = row.expanded,
+                modifier = Modifier.wrapContentSize(unbounded = true),
+            )
+        }
     } else {
         Favicon(
             urlString = row.url.orEmpty(),
@@ -1146,7 +1199,6 @@ private fun FloatingBookmarkRow(row: BookmarkRow, folderFallback: String, modifi
             BookmarkRowContent(
                 row = row,
                 folderFallback = folderFallback,
-                chevronTurn = 0f,
                 depth = 0,
             )
         }

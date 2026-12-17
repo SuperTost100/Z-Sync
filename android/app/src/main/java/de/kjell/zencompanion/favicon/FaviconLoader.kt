@@ -18,6 +18,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -33,6 +34,7 @@ import org.json.JSONObject
 object FaviconLoader {
     private const val DISK_DIR = "zen-favicons"
     private const val TIMEOUT_MS = 12_000
+    private const val DOWNLOAD_DEADLINE_MS = 30_000L
     private const val DOCUMENT_TIMEOUT_MS = 5_000
     private const val DOCUMENT_BYTES = 65_536
     private const val MAX_REDIRECTS = 4
@@ -98,6 +100,9 @@ object FaviconLoader {
         cached(key)?.let { return it }
         return withContext(Dispatchers.IO) { imageBlocking(pageURL, directURL, dataURL, key) }
     }
+
+    /** One icon a page or its manifest names, raster or SVG; null when it does not load. */
+    internal suspend fun icon(url: String): Bitmap? = withContext(Dispatchers.IO) { fetchCandidate(url) }
 
     /** Blocking fetch used from IO contexts; coalesces concurrent callers. */
     fun imageBlocking(pageURL: String, directURL: String?, dataURL: String?, cacheKey: String? = null): Bitmap? {
@@ -198,28 +203,6 @@ object FaviconLoader {
             }
         }
         return null
-    }
-
-    /** Loopback, RFC1918/LAN, `.local`/`.internal` and single-label hosts: keep off Google. */
-    private fun isPrivateHost(host: String): Boolean {
-        val h = host.removePrefix("[").removeSuffix("]").lowercase()
-        if (h.isEmpty()) return true
-        if (h == "localhost") return true
-        // Bare IPv4 / IPv6 literal, or a private IPv4 range.
-        if (h.all { it.isDigit() || it == '.' }) {
-            val parts = h.split('.').mapNotNull { it.toIntOrNull() }
-            if (parts.size == 4) {
-                val (a, b) = parts[0] to parts[1]
-                return a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && b in 16..31) ||
-                    (a == 169 && b == 254) || (a == 100 && b in 64..127) || a == 0
-            }
-            return true
-        }
-        if (h.contains(':')) return true // IPv6 literal
-        // Non-public suffixes / single-label hostnames.
-        val suffixes = listOf(".local", ".internal", ".lan", ".home", ".home.arpa", ".localhost")
-        if (suffixes.any { h.endsWith(it) }) return true
-        return !h.contains('.') // single-label intranet name
     }
 
     /**
@@ -430,13 +413,15 @@ object FaviconLoader {
                 val code = connection.responseCode
                 if (code !in 200..299) return null
                 // Capped read: a hostile server must not exhaust memory.
+                // The timeout is per read, so a trickle needs an end of its own.
+                val end = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DOWNLOAD_DEADLINE_MS)
                 connection.inputStream.use { input ->
                     val out = ByteArrayOutputStream()
                     val buffer = ByteArray(8 * 1024)
                     while (true) {
                         val n = input.read(buffer)
                         if (n < 0) break
-                        if (out.size() + n > MAX_FAVICON_BYTES) return null
+                        if (out.size() + n > MAX_FAVICON_BYTES || System.nanoTime() > end) return null
                         out.write(buffer, 0, n)
                     }
                     out.toByteArray()
@@ -503,4 +488,32 @@ object FaviconLoader {
         val svg = runCatching { String(bytes, Charsets.UTF_8) }.getOrNull() ?: return null
         return SvgRasterizer.rasterize(svg, size = 128, cacheKey = cacheKey)
     }
+}
+
+/**
+ * Loopback, RFC1918/LAN, `.local`/`.internal` and single-label hosts: keep off Google.
+ *
+ * Top-level (not a [FaviconLoader] member) so the decision table stays under test without
+ * starting the loader. A fully-qualified name can carry the root dot ("printer.local."),
+ * so every trailing dot is dropped first; a name that empties out is private too.
+ */
+internal fun isPrivateHost(host: String): Boolean {
+    val h = host.removePrefix("[").removeSuffix("]").lowercase().trimEnd('.')
+    if (h.isEmpty()) return true
+    if (h == "localhost") return true
+    // Bare IPv4 / IPv6 literal, or a private IPv4 range.
+    if (h.all { it.isDigit() || it == '.' }) {
+        val parts = h.split('.').mapNotNull { it.toIntOrNull() }
+        if (parts.size == 4) {
+            val (a, b) = parts[0] to parts[1]
+            return a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && b in 16..31) ||
+                (a == 169 && b == 254) || (a == 100 && b in 64..127) || a == 0
+        }
+        return true
+    }
+    if (h.contains(':')) return true // IPv6 literal
+    // Non-public suffixes / single-label hostnames.
+    val suffixes = listOf(".local", ".internal", ".lan", ".home", ".home.arpa", ".localhost")
+    if (suffixes.any { h.endsWith(it) }) return true
+    return !h.contains('.') // single-label intranet name
 }

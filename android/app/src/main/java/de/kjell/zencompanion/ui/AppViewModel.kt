@@ -5,19 +5,19 @@ import androidx.annotation.StringRes
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import de.kjell.zencompanion.BuildConfig
 import de.kjell.zencompanion.data.AccountStore
 import de.kjell.zencompanion.data.AppEvents
-import de.kjell.zencompanion.data.AndroidWhatsNewRepository
 import de.kjell.zencompanion.data.BrowserSettings
 import de.kjell.zencompanion.data.BookmarksSaving
 import de.kjell.zencompanion.data.BookmarksSource
 import de.kjell.zencompanion.data.BrowserControlsMode
 import de.kjell.zencompanion.data.KeptPageLifetime
+import de.kjell.zencompanion.data.ContentBlockingSettings
 import de.kjell.zencompanion.data.DemoCatalog
 import de.kjell.zencompanion.data.EssentialsColumns
 import de.kjell.zencompanion.data.ForceDarkSchedule
 import de.kjell.zencompanion.data.LaunchDestination
+import de.kjell.zencompanion.data.OnboardingChoices
 import de.kjell.zencompanion.data.SaveKind
 import de.kjell.zencompanion.data.SearchEngine
 import de.kjell.zencompanion.data.SearchEngines
@@ -26,8 +26,6 @@ import de.kjell.zencompanion.data.SearchEngineValidation
 import de.kjell.zencompanion.data.TabLayout
 import de.kjell.zencompanion.data.SnapshotCache
 import de.kjell.zencompanion.data.SpacesSyncCacheOps
-import de.kjell.zencompanion.data.WhatsNewController
-import de.kjell.zencompanion.data.WhatsNewRepository
 import de.kjell.zencompanion.favicon.FaviconLoader
 import de.kjell.zencompanion.sync.FxAClient
 import de.kjell.zencompanion.sync.FxACrypto
@@ -45,6 +43,7 @@ import de.kjell.zencompanion.ui.screens.sameTabUrl
 import de.kjell.zencompanion.ui.sendtab.ReceivedTabs
 import de.kjell.zencompanion.ui.sendtab.SendTabReceiver
 import de.kjell.zencompanion.util.FriendlyError
+import de.kjell.zencompanion.widget.WidgetLink
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -193,7 +192,7 @@ data class PreferencesState(
     val searchEngine: SearchEngine = SearchEngine.DUCKDUCKGO,
     /** User-defined engines shown after the built-ins in the picker. */
     val customSearchEngines: List<SearchEngine> = emptyList(),
-    /** Links opened from the synced spaces drawer leave Z-Sync for the default browser. */
+    /** Links opened from the synced spaces drawer leave Tara Browser for the default browser. */
     val openSpaceLinksExternally: Boolean = false,
     /** How many essentials share one grid row: adaptive (default) or a fixed 1-5. */
     val essentialsColumns: EssentialsColumns = EssentialsColumns.AUTOMATIC,
@@ -203,6 +202,8 @@ data class PreferencesState(
     val bookmarksCustomEnabled: Boolean = true,
     /** Zen (Firefox Sync) bookmarks are on; effective only with an account or demo. */
     val bookmarksZenEnabled: Boolean = false,
+    /** The Zen bookmarks page lists only the Bookmarks Toolbar's contents. */
+    val bookmarksZenToolbarOnly: Boolean = false,
     /** What a cold start opens: the tab switcher (default), search, last tab or spaces. */
     val launchDestination: LaunchDestination = LaunchDestination.TABS,
     /** The spaces open over the whole width, with a handle at the start edge to go back. */
@@ -239,6 +240,7 @@ interface PreferencesRepository {
     fun setEssentialsColumns(columns: EssentialsColumns)
     fun setSaveKind(kind: SaveKind)
     fun setBookmarkSourceEnabled(source: BookmarksSource, enabled: Boolean)
+    fun setBookmarksZenToolbarOnly(enabled: Boolean)
     fun setLaunchDestination(destination: LaunchDestination)
     fun setSpacesFullScreen(enabled: Boolean)
     fun setPeekSpaceTabs(enabled: Boolean)
@@ -270,6 +272,7 @@ internal class AndroidPreferencesRepository(private val context: Context) : Pref
         saveKind = BrowserSettings.getSaveKind(context),
         bookmarksCustomEnabled = BrowserSettings.getBookmarkSourceSwitches(context).customEnabled,
         bookmarksZenEnabled = BrowserSettings.getBookmarkSourceSwitches(context).zenEnabled,
+        bookmarksZenToolbarOnly = BrowserSettings.getBookmarksZenToolbarOnly(context),
         launchDestination = BrowserSettings.getLaunchDestination(context),
         spacesFullScreen = BrowserSettings.getSpacesFullScreen(context),
         peekSpaceTabs = BrowserSettings.getPeekSpaceTabs(context),
@@ -298,6 +301,9 @@ internal class AndroidPreferencesRepository(private val context: Context) : Pref
 
     override fun setBookmarkSourceEnabled(source: BookmarksSource, enabled: Boolean) =
         BrowserSettings.setBookmarkSourceEnabled(context, source, enabled)
+
+    override fun setBookmarksZenToolbarOnly(enabled: Boolean) =
+        BrowserSettings.setBookmarksZenToolbarOnly(context, enabled)
 
     override fun setLaunchDestination(destination: LaunchDestination) =
         BrowserSettings.setLaunchDestination(context, destination)
@@ -399,8 +405,6 @@ class AppViewModel(
     private val revokeSession: suspend (String) -> Unit = { token ->
         FxAClient(transport = AccountStore.authTransport).destroySession(token)
     },
-    private val whatsNewRepository: WhatsNewRepository = AndroidWhatsNewRepository(appContext),
-    private val appVersion: String = BuildConfig.VERSION_NAME,
     /** Wall clock for the repeated review prompt; replaceable in tests. */
     private val now: () -> Long = System::currentTimeMillis,
     /** Send Tab (real, or the demo stand-in); replaceable in tests. */
@@ -427,10 +431,6 @@ class AppViewModel(
     private val _activity = MutableStateFlow(ActivityState())
     val activity: StateFlow<ActivityState> = _activity
 
-    private val whatsNew = WhatsNewController(whatsNewRepository, appVersion)
-    private val _whatsNewVisible = MutableStateFlow(false)
-    val whatsNewVisible: StateFlow<Boolean> = _whatsNewVisible
-
     private val _reviewRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val reviewRequests: SharedFlow<Unit> = _reviewRequests
 
@@ -439,10 +439,23 @@ class AppViewModel(
     private val _launchPending = MutableStateFlow<LaunchDestination?>(null)
     val launchPending: StateFlow<LaunchDestination?> = _launchPending
 
-    // A web link another app handed to Z-Sync, opened by the spaces screen as
+    // A web link another app handed to Tara Browser, opened by the spaces screen as
     // soon as it is up — signed in or not. Never kept for a later sign-in.
     private val _incomingLink = MutableStateFlow<String?>(null)
     val incomingLink: StateFlow<String?> = _incomingLink
+
+    // Links that arrived behind it, oldest first: more than one can come in
+    // while the onboarding covers the spaces screen.
+    private val laterIncomingLinks = ArrayDeque<String>()
+
+    /** Every link that has not opened yet, in order, for the saved state. */
+    val waitingIncomingLinks: List<String>
+        get() = listOfNotNull(_incomingLink.value) + laterIncomingLinks
+
+    // Where a tap on a home-screen widget asked to go; the spaces screen takes
+    // it once it is up, like a link from another app.
+    private val _widgetLink = MutableStateFlow<WidgetLink?>(null)
+    val widgetLink: StateFlow<WidgetLink?> = _widgetLink
 
     private var reloadJob: Job? = null
     /** A reload asked for while one was running; it runs right after. */
@@ -473,6 +486,12 @@ class AppViewModel(
     private var reloading = false
     private var bootstrapped = false
     private var reviewArmedThisProcess = false
+    /** The onboarding ran at this launch: the review waits for a later one. */
+    private var onboardingShownThisLaunch = false
+
+    /** A link or a widget opened the app: the release notes wait for a plain start. */
+    private var launchHasLink = false
+    private var whatsNewShownThisLaunch = false
 
     // A cold start is the only open that counts: one process launch, one
     // consideration of where the app should open.
@@ -618,7 +637,6 @@ class AppViewModel(
         preferencesRepository.setSyncSetupHintDismissed(false)
         _browser.value = BrowserState()
         _activity.value = ActivityState()
-        _whatsNewVisible.value = false
         _launchPending.value = null
         _sessionNotice.value = null
         if (account != null) {
@@ -644,27 +662,6 @@ class AppViewModel(
     fun dismissSyncSetupHint() {
         preferencesRepository.setSyncSetupHintDismissed(true)
         _browser.value = _browser.value.copy(syncSetupHintDismissed = true)
-    }
-
-    /**
-     * Presents the What's New sheet once per app version. Demo mode skips it
-     * like the other onboarding prompts. Recording the version on presentation
-     * means a relaunch after the user swipes it away stays quiet.
-     */
-    fun presentWhatsNewIfNeeded() {
-        if (!whatsNew.shouldPresent(browserRepository.isDemo())) return
-        whatsNew.markPresented()
-        _whatsNewVisible.value = true
-    }
-
-    /** Reopens the same notes from Settings, regardless of the stored version. */
-    fun openWhatsNew() {
-        whatsNew.markPresented()
-        _whatsNewVisible.value = true
-    }
-
-    fun dismissWhatsNew() {
-        _whatsNewVisible.value = false
     }
 
     fun selectSpace(index: Int) {
@@ -817,6 +814,7 @@ class AppViewModel(
      */
     internal fun considerReviewPrompt() {
         if (browserRepository.isDemo()) return
+        if (onboardingShownThisLaunch) return
         if (!_browser.value.snapshot.hasSyncedTabs) return
         if (preferencesRepository.didRequestReview()) {
             considerRepeatReviewPrompt()
@@ -860,6 +858,8 @@ class AppViewModel(
 
     internal fun requestReviewIfEligible() {
         if (browserRepository.isDemo()) return
+        // Not over the What's New sheet, nor right after it.
+        if (whatsNewShownThisLaunch) return
         val firstAsk = !preferencesRepository.didRequestReview()
         if (!firstAsk) {
             val lastAskedAt = preferencesRepository.lastReviewRequestedAt() ?: return
@@ -1012,6 +1012,12 @@ class AppViewModel(
         _preferences.value = _preferences.value.copy(saveKind = kind)
     }
 
+    fun setBookmarksZenToolbarOnly(enabled: Boolean) {
+        preferencesRepository.setBookmarksZenToolbarOnly(enabled)
+        _preferences.value = _preferences.value.copy(bookmarksZenToolbarOnly = enabled)
+        BookmarksSaving.notifyChanged()
+    }
+
     fun setBookmarkSourceEnabled(source: BookmarksSource, enabled: Boolean) {
         preferencesRepository.setBookmarkSourceEnabled(source, enabled)
         _preferences.value = when (source) {
@@ -1029,6 +1035,42 @@ class AppViewModel(
     fun setLaunchDestination(destination: LaunchDestination) {
         preferencesRepository.setLaunchDestination(destination)
         _preferences.value = _preferences.value.copy(launchDestination = destination)
+    }
+
+    /** The saved settings as the onboarding starts from them. */
+    fun onboardingChoices(blocking: ContentBlockingSettings): OnboardingChoices {
+        val saved = _preferences.value
+        return OnboardingChoices(
+            searchEngineId = saved.searchEngine.id,
+            blocksAdsAndTrackers = blocking.ads && blocking.trackers,
+            cookies = blocking.cookieBannerMode,
+            keptPageLifetime = saved.keptPageLifetime,
+            launchDestination = saved.launchDestination,
+        )
+    }
+
+    /** Writes what differs from [initial]; the blocker's part is the caller's. */
+    fun saveOnboarding(choices: OnboardingChoices, initial: OnboardingChoices) {
+        if (choices.searchEngineId != initial.searchEngineId) {
+            (SearchEngines.builtIn + _preferences.value.customSearchEngines)
+                .firstOrNull { it.id == choices.searchEngineId }
+                ?.let(::setSearchEngine)
+        }
+        if (choices.keptPageLifetime != initial.keptPageLifetime) setKeptPageLifetime(choices.keptPageLifetime)
+        if (choices.launchDestination != initial.launchDestination) setLaunchDestination(choices.launchDestination)
+    }
+
+    /** The onboarding came up at this launch (not a replay from Settings). */
+    fun noteOnboardingShown() {
+        onboardingShownThisLaunch = true
+    }
+
+    val mayShowWhatsNew: Boolean
+        get() = !launchHasLink && !onboardingShownThisLaunch && !whatsNewShownThisLaunch
+
+    /** The What's New sheet came up: the review prompt waits for a later launch. */
+    fun noteWhatsNewShown() {
+        whatsNewShownThisLaunch = true
     }
 
     fun setSpacesFullScreen(enabled: Boolean) {
@@ -1134,12 +1176,25 @@ class AppViewModel(
      */
     fun openLinkFromAnotherApp(url: String) {
         val address = sameTabUrl(url) ?: return
-        _incomingLink.value = address
+        launchHasLink = true
+        if (address in waitingIncomingLinks) return
+        if (_incomingLink.value == null) _incomingLink.value = address else laterIncomingLinks.add(address)
     }
 
-    /** The spaces screen took the link: it opens exactly once. */
+    /** The spaces screen took the link: it opens exactly once, and the next one follows. */
     fun consumeIncomingLink() {
-        _incomingLink.value = null
+        _incomingLink.value = laterIncomingLinks.removeFirstOrNull()
+    }
+
+    /** A widget was tapped. A page it names opens like a link from another app. */
+    fun openWidgetLink(link: WidgetLink) {
+        launchHasLink = true
+        if (link is WidgetLink.Open) openLinkFromAnotherApp(link.url) else _widgetLink.value = link
+    }
+
+    /** The spaces screen acted on the widget's tap: exactly once. */
+    fun consumeWidgetLink() {
+        _widgetLink.value = null
     }
 
     /** Loads (or retries) the synced browsing history into [activity]. */

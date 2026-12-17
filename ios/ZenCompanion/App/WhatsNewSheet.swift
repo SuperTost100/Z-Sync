@@ -1,152 +1,144 @@
 import SwiftUI
 
-/// The What's New sheet: one short, scrollable release note, centred like the
-/// onboarding, with the app's accent (`Palette.accent`) as the only accent. One hero image, then a short row of feature pills that wraps onto as many lines as the text size needs,
-/// so the content scrolls rather than clipping. The Done button is pinned
-/// below the scroll area; there is no close button, so Done or a swipe down
-/// dismisses the sheet.
+/// The What's New sheet: the release's notes, and for readers whose default
+/// browser is another one, the onboarding's "Make Tara your default" after
+/// them.
 struct WhatsNewSheet: View {
-    let release: WhatsNewRelease
-    let scheme: ColorScheme
+    var release: WhatsNewRelease = .latest
 
+    private enum Page { case notes, defaultBrowser }
+
+    @State private var page: Page = .notes
+    @State private var offersDefaultBrowser = !DefaultBrowser().isKnownDefault()
+    /// The reader went to the system's Default Apps page from here.
+    @State private var choosingDefaultBrowser = false
+    /// They came back and the app could not see a yes.
+    @State private var returnedFromSettings = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
         VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .center, spacing: 24) {
-                    header
-                    hero
-                    features
+            ZStack {
+                switch page {
+                case .notes:
+                    notes.transition(.move(edge: .leading).combined(with: .opacity))
+                case .defaultBrowser:
+                    // These readers have waited for it. The longer title does without a line below.
+                    OnboardingPage(title: "whats_new.default.title", subtitle: nil) {
+                        DefaultBrowserDemo()
+                    }
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
-                .frame(maxWidth: 560)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, 24)
-                .padding(.top, 28)
-                .padding(.bottom, 24)
             }
-
-            doneButton
-                .padding(.horizontal, 24)
-                .padding(.top, 4)
-                .padding(.bottom, 20)
-                .background(Palette.groupedBackground(scheme))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            buttons
         }
-        .background(Palette.groupedBackground(scheme).ignoresSafeArea())
+        .padding(.top, 36)
+        .frame(maxWidth: verticalSizeClass == .compact ? .infinity : SpacesLayout.maxWidth)
+        .frame(maxWidth: .infinity)
+        .background { OnboardingBackdrop().ignoresSafeArea() }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+        .onAppear { offersDefaultBrowser = !DefaultBrowser().current() }
+        .onReturnFromDefaultBrowserSettings(away: $choosingDefaultBrowser) { isDefault in
+            returnedFromSettings = true
+            if isDefault { dismiss() }
+        }
+        .sensoryFeedback(.impact(weight: .light), trigger: page)
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
-        // Swiping down is a valid dismissal; the caller already marks the
-        // version as shown when it presents the sheet.
     }
 
-    private var header: some View {
-        VStack(alignment: .center, spacing: 8) {
-            Text(release.title)
-                .zenFont(30, weight: .bold, design: .rounded)
-                .foregroundStyle(Palette.ink(scheme))
-                .multilineTextAlignment(.center)
-                .accessibilityAddTraits(.isHeader)
+    // MARK: Notes
 
-            Text(release.subtitle)
-                .font(.body)
-                .multilineTextAlignment(.center)
-                .foregroundStyle(Palette.ink(scheme).opacity(0.65))
-                .fixedSize(horizontal: false, vertical: true)
+    private var notes: some View {
+        let ink = Palette.ink(scheme)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(verbatim: release.title)
+                        .zenFont(30, weight: .bold, design: .rounded)
+                        .foregroundStyle(ink)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(verbatim: release.subtitle)
+                        .zenFont(16, design: .rounded)
+                        .foregroundStyle(ink.opacity(0.58))
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(release.items) { item in
+                        row(item, ink: ink)
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 12)
         }
+        .scrollBounceBehavior(.basedOnSize)
     }
 
-    /// The hero image, full width at its own aspect ratio. It is decorative
-    /// apart from one label for VoiceOver.
-    private var hero: some View {
-        Image(release.heroImage)
-            .resizable()
-            .scaledToFit()
-            .frame(maxWidth: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Text(release.heroAccessibilityLabel))
-            .accessibilityAddTraits(.isImage)
+    private func row(_ item: WhatsNewItem, ink: Color) -> some View {
+        HStack(spacing: 16) {
+            Image(systemName: item.symbol)
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(ink)
+                .frame(width: 34)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: item.title)
+                    .zenFont(17, weight: .semibold, design: .rounded)
+                    .foregroundStyle(ink)
+                Text(verbatim: item.detail)
+                    .zenFont(15, design: .rounded)
+                    .foregroundStyle(ink.opacity(0.62))
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 15)
+        .onboardingGlass(onboardingCardShape)
+        .accessibilityElement(children: .combine)
     }
 
-    /// A caption and the remaining features as small pills. VoiceOver reads
-    /// the caption as a header and each pill as plain text.
-    private var features: some View {
-        VStack(alignment: .center, spacing: 10) {
-            Text(release.featuresHeading)
-                .zenFont(13, weight: .semibold)
-                .tracking(0.5)
-                .foregroundStyle(Palette.ink(scheme).opacity(0.65))
-                .accessibilityAddTraits(.isHeader)
+    // MARK: Buttons
 
-            PillFlowLayout(spacing: 8) {
-                ForEach(release.items) { item in
-                    Text(item.title)
-                        .zenFont(14)
-                        .foregroundStyle(Palette.ink(scheme))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Palette.lift(scheme), in: Capsule(style: .continuous))
-                        .glassRimCapsule()
+    private var buttons: some View {
+        // Sideways the sheet is short: both share one row.
+        let layout = verticalSizeClass == .compact
+            ? AnyLayout(HStackLayout(spacing: 12))
+            : AnyLayout(VStackLayout(spacing: 6))
+        return layout {
+            PrimaryCapsuleButton(titleKey: primaryTitle, scheme: scheme, action: primaryAction)
+            if page == .defaultBrowser {
+                // Where the system does not tell whether the choice was made,
+                // "Not now" would be wrong after the trip.
+                OnboardingSecondaryButton(title: returnedFromSettings ? "common.done" : "onboarding.default.not_now") {
+                    dismiss()
                 }
             }
         }
+        .padding(.horizontal, 24)
+        .padding(.top, 24)
+        .padding(.bottom, page == .notes ? 12 : 0)
     }
 
-    private var doneButton: some View {
-        PrimaryCapsuleButton(titleKey: "whats_new.done", scheme: scheme) {
+    private var primaryTitle: LocalizedStringKey {
+        if page == .defaultBrowser { return "onboarding.default.set" }
+        return offersDefaultBrowser ? "onboarding.continue" : "common.done"
+    }
+
+    private func primaryAction() {
+        if page == .defaultBrowser {
+            guard let url = ExternalBrowser.defaultBrowserSettingsURL else { return dismiss() }
+            DefaultBrowser().willChoose()
+            choosingDefaultBrowser = true
+            UIApplication.shared.open(url)
+        } else if offersDefaultBrowser {
+            withAnimation(.spring(response: 0.45, dampingFraction: 0.9)) { page = .defaultBrowser }
+        } else {
             dismiss()
         }
-    }
-}
-
-/// Lays pills out left to right and wraps them onto new lines, so the row
-/// grows with Dynamic Type instead of clipping. Each line is centred.
-private struct PillFlowLayout: Layout {
-    var spacing: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let rows = arrange(subviews, maxWidth: proposal.width ?? .infinity)
-        let width = rows.map(\.width).max() ?? 0
-        let height = rows.map(\.height).reduce(0, +) + spacing * CGFloat(max(rows.count - 1, 0))
-        return CGSize(width: width, height: height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var y = bounds.minY
-        for row in arrange(subviews, maxWidth: bounds.width) {
-            var x = bounds.minX + (bounds.width - row.width) / 2
-            for index in row.indices {
-                let size = subviews[index].sizeThatFits(.init(width: bounds.width, height: nil))
-                subviews[index].place(at: CGPoint(x: x, y: y), proposal: .init(size))
-                x += size.width + spacing
-            }
-            y += row.height + spacing
-        }
-    }
-
-    private struct Row {
-        var indices: [Int] = []
-        var width: CGFloat = 0
-        var height: CGFloat = 0
-    }
-
-    private func arrange(_ subviews: Subviews, maxWidth: CGFloat) -> [Row] {
-        var rows: [Row] = []
-        var current = Row()
-        for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(.init(width: maxWidth, height: nil))
-            let needed = current.indices.isEmpty ? size.width : current.width + spacing + size.width
-            if needed > maxWidth, !current.indices.isEmpty {
-                rows.append(current)
-                current = Row()
-            }
-            current.width = current.indices.isEmpty ? size.width : current.width + spacing + size.width
-            current.height = max(current.height, size.height)
-            current.indices.append(index)
-        }
-        if !current.indices.isEmpty {
-            rows.append(current)
-        }
-        return rows
     }
 }

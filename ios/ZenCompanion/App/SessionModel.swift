@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Observation
 
@@ -12,10 +13,15 @@ final class SessionModel {
     /// Explains an automatic sign-out in the signed-out home's sign-in card
     /// (e.g. the Mozilla account password changed on another device).
     var sessionNotice: String?
-    /// A web link another app handed over. The home screen takes it once,
-    /// signed in or out, so the link opens even without an account. If that
+    /// Web links another app handed over, oldest first: more than one can
+    /// arrive while the onboarding covers the home screen. It takes each one
+    /// once, signed in or out, so a link opens even without an account. If that
     /// never happens in this launch, the app being left ends it with the model.
-    var pendingOpenURL: URL?
+    private(set) var pendingOpenURLs: [URL] = []
+    var pendingOpenURL: URL? { pendingOpenURLs.first }
+    /// What a widget was tapped for (search, tab switcher, a space, ...).
+    /// Taken once by the home screen, like `pendingOpenURL`.
+    var pendingWidgetLink: WidgetLink?
 
     private var demoTapCount = 0
     private var lastDemoTap = Date.distantPast
@@ -25,6 +31,7 @@ final class SessionModel {
     private let preferences: PreferencesStoring
     private let haptics: HapticsPlaying
     private let signerOut: SessionSigningOut
+    private let defaultBrowser: DefaultBrowser
     private let now: () -> Date
 
     init(
@@ -33,6 +40,7 @@ final class SessionModel {
         preferences: PreferencesStoring = AppServices.preferences,
         haptics: HapticsPlaying = AppServices.haptics,
         signerOut: SessionSigningOut = AppServices.sessionSignerOut,
+        defaultBrowser: DefaultBrowser? = nil,
         now: @escaping () -> Date = Date.init
     ) {
         self.accounts = accounts
@@ -40,6 +48,7 @@ final class SessionModel {
         self.preferences = preferences
         self.haptics = haptics
         self.signerOut = signerOut
+        self.defaultBrowser = defaultBrowser ?? DefaultBrowser()
         self.now = now
         // Read the stored session now, not only in `load()`: `HomeView` builds
         // its first view from this model before any `.onAppear` runs, so a
@@ -100,21 +109,48 @@ final class SessionModel {
 
     /// Routes a link that arrived through `.onOpenURL`. Any app can hand one
     /// over, so only an accepted address gets through: a plain `http`/`https`
-    /// link, or the app's own `zsync://open?url=` form. Nothing else about the
+    /// link, or the app's own `tara://open?url=` form
+    /// (`zsync://` too). Nothing else about the
     /// event is read.
     func openLinkFromAnotherApp(_ url: URL) {
+        if let link = WidgetLink(url: url) {
+            if case .open(let address) = link {
+                arrived(address)
+            } else {
+                arrived(link)
+            }
+            return
+        }
         guard let address = BrowserInput.incomingWebAddress(url) else { return }
-        // iOS hands back what this app just sent out once Z-Sync holds the
+        defaultBrowser.linkArrived(url)
+        // iOS hands back what this app just sent out once Tara Browser holds the
         // browser role. Consuming the record here keeps that arrival from
         // matching a later link; the URL goes to the in-app browser and is
         // never handed out again from this path.
         _ = ExternalBrowser.consumeOwnHandOff(address)
-        pendingOpenURL = address
+        arrived(address)
     }
 
-    /// The spaces screen opened the pending link: it happens exactly once.
-    func consumePendingOpenURL() {
-        pendingOpenURL = nil
+    /// Kept for a screen that is not up yet or still covered, and handed at
+    /// once to one that is.
+    private func arrived(_ address: URL) {
+        if !pendingOpenURLs.contains(address) { pendingOpenURLs.append(address) }
+        LinkArrival.arrived.send(.page(address))
+    }
+
+    func arrived(_ link: WidgetLink) {
+        pendingWidgetLink = link
+        LinkArrival.arrived.send(.widget(link))
+    }
+
+    /// The spaces screen opened this pending link: it happens exactly once.
+    func consumePendingOpenURL(_ url: URL) {
+        pendingOpenURLs.removeAll { $0 == url }
+    }
+
+    /// The home screen acted on the widget's tap: it happens exactly once.
+    func consumePendingWidgetLink() {
+        pendingWidgetLink = nil
     }
 
     func presentSignIn() {
@@ -147,4 +183,12 @@ final class SessionModel {
         account = snap
         sessionNotice = nil
     }
+}
+
+/// A link or a widget's tap that just came in, for the screen that is up.
+enum LinkArrival: Equatable {
+    case page(URL)
+    case widget(WidgetLink)
+
+    @MainActor static let arrived = PassthroughSubject<LinkArrival, Never>()
 }

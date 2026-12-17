@@ -9,6 +9,7 @@ struct ShareSheetView: View {
     let cancel: () -> Void
 
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var model: ShareModel
     /// The page is being sent to another device: the list takes the picker's
     /// place, and a successful send finishes the whole share.
@@ -32,8 +33,24 @@ struct ShareSheetView: View {
 
     private var selectedSpace: ZenSpace? { model.selectedSpace }
 
+    /// An iPhone on its side: the page's icon sits right at the top there, so
+    /// the Pin screen's pill goes to the corner opposite the menu.
+    private var isShort: Bool { verticalSizeClass == .compact }
+
+    /// The space whose colours fill the sheet: only while a tab is being
+    /// pinned to a space that has a theme of its own. Everything else
+    /// (bookmarks, sending, status) sits on the app's Nebelwald fog, the
+    /// tab switcher's background.
+    private var backgroundTheme: ZenSpaceTheme? {
+        guard !model.isPickingBookmark, !model.bookmarkSaved, deviceModel == nil else { return nil }
+        switch model.phase {
+        case .pick, .saving, .saved: return selectedSpace?.theme
+        default: return nil
+        }
+    }
+
     private var effectiveScheme: ColorScheme {
-        if let isDark = selectedSpace?.theme?.isDarkTheme {
+        if let isDark = backgroundTheme?.isDarkTheme {
             return isDark ? .dark : .light
         }
         return scheme
@@ -115,17 +132,28 @@ struct ShareSheetView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // Glass and system controls read the sheet's own light or dark, the
+        // space's, not the phone's.
+        .environment(\.colorScheme, effectiveScheme)
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: model.phase)
-        .background(
-            ZenSpaceGradientBackground(
-                theme: selectedSpace?.theme,
-                scheme: effectiveScheme,
-                // TEST (dark-mode experiment): follow the system appearance.
-                // Revert by deleting this argument.
-                darkenDots: scheme == .dark
-            )
+        .background {
+            ZStack {
+                NebelwaldBackground()
+                    .environment(\.colorScheme, scheme)
+                if let backgroundTheme {
+                    ZenSpaceGradientBackground(
+                        theme: backgroundTheme,
+                        scheme: effectiveScheme,
+                        // TEST (dark-mode experiment): follow the system appearance.
+                        // Revert by deleting this argument.
+                        darkenDots: scheme == .dark
+                    )
+                    .transition(.opacity)
+                }
+            }
+            .animation(.easeInOut(duration: 0.3), value: backgroundTheme != nil)
             .ignoresSafeArea()
-        )
+        }
         .onAppear { model.onFinished = finish }
         .onChange(of: model.headlineTitle) { _, _ in model.followResolvedTitle() }
         .onChange(of: model.phase) { _, newPhase in
@@ -160,6 +188,11 @@ struct ShareSheetView: View {
             pickerContent
             ScrollView { pickerContent }
         }
+        .overlay(alignment: isShort ? .topLeading : .top) {
+            savedPill
+                .padding(.top, 20)
+                .padding(.leading, isShort ? 24 : 0)
+        }
         // The actions menu has its own corner, out of Pin's way.
         .overlay(alignment: .topTrailing) {
             if model.url != nil {
@@ -172,11 +205,26 @@ struct ShareSheetView: View {
 
     private var pickerContent: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 20)
+            // With large text there may be no room to spare: the pill then
+            // keeps a line of its own.
+            Spacer(minLength: model.alreadySaved == nil || isShort ? 20 : 20 + Self.cornerButtonSide + 12)
 
             pageHeader
 
             HStack(spacing: 10) {
+                if model.allowsNormalTabs {
+                    // Keep the round button whole; the pill is the part that
+                    // may have to truncate on a narrow sheet.
+                    SaveKindMenuButton(
+                        kind: model.saveKind,
+                        scheme: effectiveScheme,
+                        style: .glass,
+                        isEnabled: model.phase != .saving,
+                        onSelect: { model.selectSaveKind($0) }
+                    )
+                    .layoutPriority(1)
+                }
+
                 PinDestinationMenuButton(
                     destination: model.destination,
                     spaces: model.spaces,
@@ -185,32 +233,13 @@ struct ShareSheetView: View {
                     allowsFolders: model.saveKind == .pinned,
                     isEnabled: model.phase != .saving,
                     inkColor: UIColor(Palette.ink(effectiveScheme)),
+                    glass: true,
                     onSelect: { chosen in
                         model.selectDestination(chosen)
                     }
                 )
-                // The space icon's art sits inside its 24pt frame with a
-                // transparent margin the system chevron does not have, so an
-                // even pad reads a point heavier on the leading side. 17/18
-                // keeps the white space either side of the pill equal.
-                .padding(.leading, 17)
-                .padding(.trailing, 18)
-                .padding(.vertical, 11)
-                .modifier(DomedFill(shape: Capsule(style: .continuous), scheme: effectiveScheme))
-                .glassRimCapsule()
+                .modifier(LegacyPillChrome(scheme: effectiveScheme))
                 .accessibilityLabel(Text("share.workspace"))
-
-                if model.allowsNormalTabs {
-                    // Keep the round button whole; the pill is the part that
-                    // may have to truncate on a narrow sheet.
-                    SaveKindMenuButton(
-                        kind: model.saveKind,
-                        scheme: effectiveScheme,
-                        isEnabled: model.phase != .saving,
-                        onSelect: { model.selectSaveKind($0) }
-                    )
-                    .layoutPriority(1)
-                }
             }
             .padding(.top, 28)
             .padding(.horizontal, 24)
@@ -221,127 +250,128 @@ struct ShareSheetView: View {
 
             Spacer()
 
-            VStack(spacing: 14) {
-                Button {
-                    Task { await model.save() }
-                } label: {
-                    Group {
-                        if model.phase == .saving {
-                            ProgressView().tint(Palette.onInk(effectiveScheme))
-                        } else {
-                            Text(LocalizedStringKey(model.saveKind == .normal ? "share.save_normal" : "share.save"))
-                                .zenFont(17, weight: .semibold, design: .rounded)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                    .foregroundStyle(Palette.onInk(effectiveScheme))
-                    .modifier(DomedFill(shape: Capsule(), scheme: effectiveScheme, fill: model.canSave ? Palette.ink(effectiveScheme) : Palette.ink(effectiveScheme).opacity(0.28)))
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(LiquidPressButtonStyle())
-                .disabled(!model.canSave)
-
-                Button(action: cancel) {
-                    Text("common.cancel")
-                        .zenFont(16, weight: .medium, design: .rounded)
-                        .foregroundStyle(Palette.ink(effectiveScheme).opacity(0.6))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(PressedButtonStyle())
+            VStack(spacing: 6) {
+                ProminentGlassButton(
+                    title: Text(LocalizedStringKey(model.saveKind == .normal ? "share.save_normal" : "share.save")),
+                    isWorking: model.phase == .saving,
+                    isEnabled: model.canSave,
+                    scheme: effectiveScheme,
+                    action: { Task { await model.save() } }
+                )
+                cancelButton
             }
             .padding(.horizontal, 24)
-            .padding(.bottom, 28)
+            .padding(.bottom, Self.bottomInset)
         }
     }
 
-    /// Bookmark mode: the Pin screen's page header, then where the bookmark
-    /// goes, as a list on the sheet itself. Pin and Bookmark switch in the
-    /// corner menu; the last one used is where the next share opens.
-    private var bookmarkPicker: some View {
-        VStack(spacing: 0) {
-            // Clear of the corner menu, which shares this band.
-            Color.clear.frame(height: 56)
-
-            pageHeader
-
-            if model.bookmarkSources.count > 1 {
-                ShareBookmarkSourceChips(
-                    sources: model.bookmarkSources,
-                    selected: bookmarkDestination.source,
-                    scheme: effectiveScheme,
-                    onSelect: { source in
-                        guard source != bookmarkDestination.source else { return }
-                        model.selectBookmarkDestination(BookmarkDestination(source: source))
-                    }
-                )
-                .padding(.top, 22)
+    /// Says that the chosen space or bookmark source has this link already.
+    /// On the corner menu's line, where nothing else is, so it moves nothing
+    /// when it comes or goes.
+    private var savedPill: some View {
+        ZStack {
+            if let saved = model.alreadySaved {
+                SavedPill(saved: saved, scheme: effectiveScheme)
+                    // Clear of the menu on the one side, and even on the other.
+                    .padding(.horizontal, isShort ? 0 : 24 + Self.cornerButtonSide + 8)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
+        }
+        .frame(height: Self.cornerButtonSide)
+        .animation(.spring(response: 0.3, dampingFraction: 0.85), value: model.alreadySaved)
+    }
 
-            ScrollView {
-                ShareBookmarkPlaces(
+    /// Room under Cancel. The sheet already ends above the home indicator,
+    /// so a small gap keeps the actions low, where the thumb is.
+    private static let bottomInset: CGFloat = 6
+
+    /// The corner buttons (the menu, Back) at the tab switcher's toolbar
+    /// size: its round Settings button, 48pt with an 18pt glyph.
+    private static let cornerButtonSide: CGFloat = 48
+
+    private var cancelButton: some View {
+        Button(action: cancel) {
+            Text("common.cancel")
+                .zenFont(16, weight: .medium, design: .rounded)
+                .foregroundStyle(Palette.ink(effectiveScheme).opacity(0.6))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressedButtonStyle())
+    }
+
+    /// Bookmark mode: the Pin screen's page header, then the sources and the
+    /// folders as the browser's bookmark sheet shows them. The whole page
+    /// scrolls; the corner menu stays on top and Save and Cancel stay at the
+    /// bottom. Pin and Bookmark switch in the corner menu; the last one used
+    /// is where the next share opens.
+    private var bookmarkPicker: some View {
+        ScrollView(.vertical) {
+            VStack(spacing: 0) {
+                pageHeader
+
+                if model.bookmarkSources.count > 1 {
+                    BookmarkSourceSwitcher(
+                        sources: model.bookmarkSources,
+                        selected: bookmarkDestination.source,
+                        scheme: effectiveScheme,
+                        centered: true,
+                        onSelect: { model.selectBookmarkDestination(BookmarkDestination(source: $0)) }
+                    )
+                    .padding(.horizontal, 24)
+                    .padding(.top, 24)
+                }
+
+                BookmarkFolderPicker(
                     destination: bookmarkDestination,
                     trees: model.bookmarkTrees,
                     scheme: effectiveScheme,
                     onSelect: { model.selectBookmarkDestination($0) }
                 )
                 .padding(.horizontal, 24)
+                .padding(.top, model.bookmarkSources.count > 1 ? 16 : 26)
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .padding(.top, model.bookmarkSources.count > 1 ? 14 : 24)
-
-            if let error = model.error {
-                Text(error)
-                    .zenFont(13, design: .rounded)
-                    .foregroundStyle(Palette.ink(effectiveScheme).opacity(0.7))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
-                    .padding(.top, 8)
+            .padding(.bottom, 20)
+        }
+        .scrollIndicators(.hidden)
+        .scrollBounceBehavior(.basedOnSize)
+        .edgeBar(.top) {
+            HStack {
+                Spacer()
+                moreActions
             }
-
-            VStack(spacing: 14) {
-                Button {
-                    Task { await model.saveBookmark() }
-                } label: {
-                    Group {
-                        if model.phase == .bookmarkSaving {
-                            ProgressView().tint(Palette.onInk(effectiveScheme))
-                        } else {
-                            Text("bookmark.save_button")
-                                .zenFont(17, weight: .semibold, design: .rounded)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 16)
-                    .foregroundStyle(Palette.onInk(effectiveScheme))
-                    .modifier(DomedFill(shape: Capsule(), scheme: effectiveScheme, fill: model.canSaveBookmark ? Palette.ink(effectiveScheme) : Palette.ink(effectiveScheme).opacity(0.28)))
-                    .contentShape(Capsule())
+            .overlay { savedPill }
+            .padding(.top, 20)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 8)
+        }
+        .edgeBar(.bottom) {
+            VStack(spacing: 6) {
+                // Right above Save, so a failed save shows however far the
+                // folders are scrolled.
+                if let error = model.error {
+                    Text(error)
+                        .zenFont(13, design: .rounded)
+                        .foregroundStyle(Palette.ink(effectiveScheme).opacity(0.7))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 4)
                 }
-                .buttonStyle(LiquidPressButtonStyle())
-                .disabled(!model.canSaveBookmark)
-
-                Button(action: cancel) {
-                    Text("common.cancel")
-                        .zenFont(16, weight: .medium, design: .rounded)
-                        .foregroundStyle(Palette.ink(effectiveScheme).opacity(0.6))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(PressedButtonStyle())
+                ProminentGlassButton(
+                    title: Text("bookmark.save_button"),
+                    isWorking: model.phase == .bookmarkSaving,
+                    isEnabled: model.canSaveBookmark,
+                    scheme: effectiveScheme,
+                    action: { Task { await model.saveBookmark() } }
+                )
+                cancelButton
             }
             .padding(.horizontal, 24)
             .padding(.top, 12)
-            .padding(.bottom, 28)
+            .padding(.bottom, Self.bottomInset)
         }
         .disabled(model.phase == .bookmarkSaving)
-        .overlay(alignment: .topTrailing) {
-            moreActions
-                .padding(.top, 20)
-                .padding(.trailing, 24)
-        }
+        .tint(Palette.accent(effectiveScheme))
     }
 
     private var bookmarkDestination: BookmarkDestination {
@@ -370,16 +400,33 @@ struct ShareSheetView: View {
             .lineLimit(3)
             .padding(.horizontal, 28)
 
-            if let urlText = model.url?.absoluteString {
-                Text(urlText)
-                    .zenFont(14, weight: .regular, design: .rounded)
-                    .foregroundStyle(Palette.ink(effectiveScheme).opacity(0.55))
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
+            // A page without a title already shows its site as the title.
+            if let url = model.url,
+               model.isPickingBookmark || !Self.titleIsSite(model.headlineTitle, url) {
+                // The site, not the address: one quiet line the title leads,
+                // however long the path behind it is.
+                Text(verbatim: Self.siteName(url))
+                    .zenFont(15, weight: .medium, design: .rounded)
+                    .foregroundStyle(Palette.ink(effectiveScheme).opacity(0.5))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                     .padding(.horizontal, 32)
                     .padding(.top, 6)
+                    .accessibilityLabel(Text(verbatim: url.absoluteString))
             }
         }
+    }
+
+    /// The host in lower case without "www.", or the whole address when
+    /// there is none.
+    static func siteName(_ url: URL) -> String {
+        guard let host = url.host()?.lowercased(), !host.isEmpty else { return url.absoluteString }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    static func titleIsSite(_ title: String, _ url: URL) -> Bool {
+        let bare = title.lowercased().hasPrefix("www.") ? String(title.dropFirst(4)) : title
+        return bare.caseInsensitiveCompare(siteName(url)) == .orderedSame
     }
 
     /// The sheet's corner chip: one menu for what it can do besides a save.
@@ -417,51 +464,56 @@ struct ShareSheetView: View {
             .disabled(model.phase == .saving || model.phase == .bookmarkSaving)
         } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(Palette.ink(effectiveScheme))
-                .frame(width: 40, height: 40)
-                .modifier(DomedFill(shape: Circle(), scheme: effectiveScheme))
-                .glassRimCapsule()
+                .frame(width: Self.cornerButtonSide, height: Self.cornerButtonSide)
+                .modifier(GlassCircle(scheme: effectiveScheme))
                 .contentShape(Circle())
         }
         .disabled(model.phase == .saving || model.phase == .bookmarkSaving)
         .accessibilityLabel(Text("browser.more"))
     }
 
-    /// The device list with the share sheet's own chrome: back to Pin, the
-    /// page being sent, and Cancel. A successful send finishes the share the
-    /// way a successful pin does.
+    /// The device list in the share sheet's own chrome: the glass back
+    /// button where the menu chip sits, the page being sent as the header,
+    /// the devices as glass rows, and Cancel where the save actions are. A
+    /// successful send finishes the share the way a successful pin does.
     private func sendToDevice(_ deviceModel: SendToDeviceModel) -> some View {
         VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 12) {
+            HStack {
                 Button {
                     self.deviceModel = nil
                 } label: {
                     Image(systemName: "chevron.backward")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(Palette.ink(effectiveScheme))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+                        .frame(width: Self.cornerButtonSide, height: Self.cornerButtonSide)
+                        .modifier(GlassCircle(scheme: effectiveScheme))
+                        .contentShape(Circle())
                 }
-                .buttonStyle(PressedButtonStyle())
+                .buttonStyle(.plain)
                 .accessibilityLabel(Text("browser.back"))
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("send_tab.title")
-                        .zenFont(20, weight: .bold, design: .rounded)
-                        .foregroundStyle(Palette.ink(effectiveScheme))
-                    Text(verbatim: deviceModel.headline)
-                        .zenFont(14, design: .rounded)
-                        .foregroundStyle(Palette.ink(effectiveScheme).opacity(0.6))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 10)
+                Spacer()
             }
-            .padding(.leading, 8)
-            .padding(.trailing, 20)
             .padding(.top, 20)
+            .padding(.horizontal, 24)
+
+            VStack(spacing: 0) {
+                Favicon(urlString: deviceModel.url.absoluteString, size: 52)
+                    .padding(.bottom, 14)
+                Text("send_tab.title")
+                    .zenFont(22, weight: .semibold, design: .rounded)
+                    .foregroundStyle(Palette.ink(effectiveScheme))
+                Text(verbatim: deviceModel.headline)
+                    .zenFont(15, weight: .medium, design: .rounded)
+                    .foregroundStyle(Palette.ink(effectiveScheme).opacity(0.5))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 32)
+                    .padding(.top, 4)
+            }
+            .multilineTextAlignment(.center)
+            .padding(.bottom, 22)
 
             // The list alone scrolls once the sheet is short of room, so the
             // header (back and the page being sent) and Cancel stay put.
@@ -470,21 +522,14 @@ struct ShareSheetView: View {
                 ScrollView(.vertical) {
                     SendToDeviceContent(model: deviceModel, inkScheme: effectiveScheme)
                 }
+                .scrollIndicators(.hidden)
             }
 
             Spacer(minLength: 16)
 
-            Button(action: cancel) {
-                Text("common.cancel")
-                    .zenFont(16, weight: .medium, design: .rounded)
-                    .foregroundStyle(Palette.ink(effectiveScheme).opacity(0.6))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(PressedButtonStyle())
-            .padding(.horizontal, 24)
-            .padding(.bottom, 24)
+            cancelButton
+                .padding(.horizontal, 24)
+                .padding(.bottom, Self.bottomInset)
         }
         .onAppear { deviceModel.onFinished = finish }
     }
@@ -519,16 +564,13 @@ struct ShareSheetView: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 28)
             if let action {
-                Button(action: run) {
-                    Text(action)
-                        .zenFont(17, weight: .semibold, design: .rounded)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 16)
-                        .foregroundStyle(Palette.onInk(effectiveScheme))
-                        .modifier(DomedFill(shape: Capsule(), scheme: effectiveScheme, fill: Palette.ink(effectiveScheme)))
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(LiquidPressButtonStyle())
+                ProminentGlassButton(
+                    title: Text(verbatim: action),
+                    isWorking: false,
+                    isEnabled: true,
+                    scheme: effectiveScheme,
+                    action: run
+                )
                 .padding(.horizontal, 24)
                 .padding(.top, 8)
             }
@@ -550,121 +592,167 @@ struct ShareSheetView: View {
     }
 }
 
-// MARK: - Bookmark mode parts
+// MARK: - Parts
 
-/// Z-Sync or Zen, as two chips under the page: the chosen one filled with
-/// the accent.
-private struct ShareBookmarkSourceChips: View {
-    let sources: [BookmarksSource]
-    let selected: BookmarksSource
+/// The sheet's main action, full width: a prominent Liquid Glass button in
+/// the ink colour on iOS 26, the domed ink pill before.
+private struct ProminentGlassButton: View {
+    let title: Text
+    let isWorking: Bool
+    let isEnabled: Bool
     let scheme: ColorScheme
-    let onSelect: (BookmarksSource) -> Void
+    let action: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            ForEach(sources, id: \.self) { source in
-                let on = source == selected
-                Button {
-                    onSelect(source)
-                    UISelectionFeedbackGenerator().selectionChanged()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: BookmarkSourceIcon.symbol(source))
-                            .font(.system(size: 13, weight: .semibold))
-                        Text(BookmarkDestinationNames.shortTitle(source))
-                            .zenFont(15, weight: on ? .semibold : .medium, design: .rounded)
-                    }
-                    .foregroundStyle(on ? Palette.onAccent(scheme) : Palette.ink(scheme))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .modifier(DomedFill(shape: Capsule(style: .continuous), scheme: scheme, fill: on ? Palette.accent(scheme) : nil))
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(PressedButtonStyle())
-                .accessibilityAddTraits(on ? .isSelected : [])
+        if #available(iOS 26.0, *) {
+            Button(action: action) {
+                label
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .foregroundStyle(Palette.onInk(scheme))
             }
+            .buttonStyle(.glassProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.large)
+            .tint(Palette.ink(scheme))
+            .disabled(!isEnabled)
+        } else {
+            Button(action: action) {
+                label
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+                    .foregroundStyle(Palette.onInk(scheme))
+                    .modifier(DomedFill(
+                        shape: Capsule(),
+                        scheme: scheme,
+                        fill: isEnabled ? Palette.ink(scheme) : Palette.ink(scheme).opacity(0.28)
+                    ))
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(LiquidPressButtonStyle())
+            .disabled(!isEnabled)
+        }
+    }
+
+    @ViewBuilder
+    private var label: some View {
+        if isWorking {
+            ProgressView().tint(Palette.onInk(scheme))
+        } else {
+            title
+                .zenFont(17, weight: .semibold, design: .rounded)
         }
     }
 }
 
-/// Every place of the chosen source, on one glass card: the source's root,
-/// then its folders indented by depth. The chosen one carries a checkmark.
-private struct ShareBookmarkPlaces: View {
-    let destination: BookmarkDestination
-    let trees: [BookmarksSource: [BookmarkNode]]
+/// "Already pinned" and its kin: a note in a glass capsule, not a button.
+private struct SavedPill: View {
+    let saved: SavedPage
     let scheme: ColorScheme
-    let onSelect: (BookmarkDestination) -> Void
 
     var body: some View {
-        let source = destination.source
-        let folders = BookmarkDestinationNames.folders(in: trees[source] ?? [], source: source)
-        VStack(spacing: 0) {
-            row(
-                title: String(localized: "bookmarks.title"),
-                symbol: BookmarkSourceIcon.symbol(source),
-                depth: 0,
-                selected: destination.folderId == nil,
-                isFirst: true
-            ) {
-                onSelect(BookmarkDestination(source: source))
-            }
-            ForEach(folders, id: \.id) { folder in
-                row(
-                    title: folder.name,
-                    symbol: "folder",
-                    depth: folder.depth + 1,
-                    selected: destination.folderId == folder.id,
-                    isFirst: false
-                ) {
-                    onSelect(BookmarkDestination(source: source, folderId: folder.id))
-                }
-            }
+        HStack(spacing: 6) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .accessibilityHidden(true)
+            Text(title)
+                .zenFont(15, weight: .semibold, design: .rounded)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
-        .modifier(DomedFill(shape: RoundedRectangle(cornerRadius: 22, style: .continuous), scheme: scheme))
+        .foregroundStyle(Palette.ink(scheme))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .modifier(GlassPill(scheme: scheme))
+        .accessibilityElement(children: .combine)
+        .onAppear { announce() }
+        .onChange(of: saved) { announce() }
     }
 
-    private func row(
-        title: String,
-        symbol: String,
-        depth: Int,
-        selected: Bool,
-        isFirst: Bool,
-        select: @escaping () -> Void
-    ) -> some View {
-        Button {
-            select()
-            UISelectionFeedbackGenerator().selectionChanged()
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: symbol)
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(Palette.ink(scheme).opacity(0.75))
-                    .frame(width: 22)
-                Text(title)
-                    .zenFont(16, weight: .medium, design: .rounded)
-                    .foregroundStyle(Palette.ink(scheme))
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                if selected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(Palette.ink(scheme))
-                }
-            }
-            .padding(.leading, 16 + CGFloat(depth) * 18)
-            .padding(.trailing, 18)
-            .frame(minHeight: 46)
-            .overlay(alignment: .top) {
-                if !isFirst {
-                    Rectangle()
-                        .fill(Palette.ink(scheme).opacity(0.1))
-                        .frame(height: 0.5)
-                        .padding(.leading, 16)
-                }
-            }
-            .contentShape(Rectangle())
+    private var symbol: String {
+        switch saved {
+        case .pinned: return "pin.fill"
+        case .essential: return "star.fill"
+        case .bookmarked: return "bookmark.fill"
         }
-        .buttonStyle(PressedButtonStyle())
-        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var title: String {
+        switch saved {
+        case .pinned: return String(localized: "share.already_pinned")
+        case .essential: return String(localized: "share.already_essential")
+        case .bookmarked: return String(localized: "bookmark.already")
+        }
+    }
+
+    /// It can come in after the sheet opened, or with another space.
+    private func announce() {
+        AccessibilityNotification.Announcement(title).post()
+    }
+}
+
+/// `GlassCircle` for the pill, which is not there to be pressed.
+private struct GlassPill: ViewModifier {
+    let scheme: ColorScheme
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular, in: .capsule)
+        } else {
+            content
+                .modifier(DomedFill(shape: Capsule(), scheme: scheme))
+                .glassRimCapsule()
+        }
+    }
+}
+
+/// Before iOS 26 the destination button is a bare title: the sheet draws
+/// the domed pill around it. On iOS 26 the button is its own glass capsule.
+private struct LegacyPillChrome: ViewModifier {
+    let scheme: ColorScheme
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+        } else {
+            content
+                // The space icon's art sits inside its 24pt frame with a
+                // transparent margin the system chevron does not have, so an
+                // even pad reads a point heavier on the leading side. 17/18
+                // keeps the white space either side of the pill equal.
+                .padding(.leading, 17)
+                .padding(.trailing, 18)
+                .padding(.vertical, 11)
+                .modifier(DomedFill(shape: Capsule(style: .continuous), scheme: scheme))
+                .glassRimCapsule()
+        }
+    }
+}
+
+/// Liquid Glass on iOS 26; the domed fill with its rim before.
+private struct GlassCircle: ViewModifier {
+    let scheme: ColorScheme
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.interactive(), in: .circle)
+        } else {
+            content
+                .modifier(DomedFill(shape: Circle(), scheme: scheme))
+                .glassRimCapsule()
+        }
+    }
+}
+
+private extension View {
+    /// A bar the scroll content passes under: the system's soft scroll edge
+    /// on iOS 26, a plain inset before.
+    @ViewBuilder
+    func edgeBar<Bar: View>(_ edge: VerticalEdge, @ViewBuilder content: () -> Bar) -> some View {
+        if #available(iOS 26.0, *) {
+            safeAreaBar(edge: edge) { content() }
+        } else {
+            safeAreaInset(edge: edge) { content() }
+        }
     }
 }

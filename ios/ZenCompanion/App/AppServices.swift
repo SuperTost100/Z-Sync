@@ -19,22 +19,27 @@ enum PreferenceKeys {
     static let openSpaceLinksExternally = "open_space_links_externally"
     /// A tab tapped inside a space floats as a preview card over the spaces.
     static let peekSpaceTabs = "peek_space_tabs"
+    /// Private tabs open only after Face ID (or the device passcode).
+    static let lockPrivateTabs = "lock_private_tabs"
+    static let unlockPrivateTabsManually = "unlock_private_tabs_manually"
     static let saveKind = "save_kind"
     /// Which bookmarks the page shows: this app's own or Zen's. Written to
     /// both stores so the Share Extension sees the same choice.
     static let bookmarksSource = "bookmarksSource"
-    /// No longer a setting; kept so `WhatsNew` still recognises an older store.
+    /// No longer a setting; kept so `FirstLaunch` still recognises an older store.
     static let toolbarPlacement = "toolbar_placement"
     /// Older launch choice; read once to migrate into `launchDestination`.
     static let openIntoSearch = "open_into_search"
     /// What a cold start opens. Replaces `openIntoSearch`; the old key is read
     /// once so an existing choice carries over.
     static let launchDestination = "launch_destination"
-    static let askBeforeOpeningApps = "ask_before_opening_apps"
+    static let httpsOnly = "https_only"
     static let keptPageLifetime = "kept_page_lifetime"
     static let forceDark = "force_dark"
     static let forceDarkSchedule = "force_dark_schedule"
     static let essentialsColumns = "essentials_columns"
+    /// Set once the reader has left a tip; unlocks the supporter app icons.
+    static let supporterUnlocked = "supporter_unlocked"
     /// The essentials row in the search layer is shown.
     static let searchEssentialsEnabled = "search_essentials_enabled"
     /// Where that row's tiles come from: `custom` or `zen`.
@@ -60,14 +65,17 @@ enum PreferenceKeys {
     static let translationTargetLanguage = "translation_target_language"
     /// Pages are translated as they load, without a tap.
     static let translationAuto = "translation_auto"
-    /// Marketing version whose What's New sheet was already presented.
-    static let whatsNewShownVersion = "whatsNewShownVersion"
     /// Marketing version of the first launch that recorded it, or
     /// `updatedFromEarlierVersion` when the app was in use before that.
     static let firstLaunchVersion = "firstLaunchVersion"
     static let updatedFromEarlierVersion = "earlier"
-    /// The first-run onboarding was finished or skipped.
+    /// The short onboarding of 1.7 was finished. Only read now: it marks a
+    /// reader who knew the app before the browser onboarding.
     static let didCompleteOnboarding = "didCompleteOnboarding"
+    /// The browser onboarding was finished.
+    static let didCompleteBrowserOnboarding = "didCompleteBrowserOnboarding"
+    /// The release whose What's New notes were shown last.
+    static let whatsNewShownVersion = "whatsNewShownVersion"
 }
 
 enum PreferenceScope {

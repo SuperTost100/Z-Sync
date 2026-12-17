@@ -1,159 +1,174 @@
 package de.kjell.zencompanion.ui.sheets
 
-import androidx.compose.foundation.Image
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
-import de.kjell.zencompanion.ui.theme.ZenPrimaryButton
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import de.kjell.zencompanion.R
+import de.kjell.zencompanion.data.WhatsNewItem
 import de.kjell.zencompanion.data.WhatsNewRelease
+import de.kjell.zencompanion.ui.components.DefaultBrowser
+import de.kjell.zencompanion.ui.components.rememberDefaultBrowserRequest
+import de.kjell.zencompanion.ui.components.rememberIsDefaultBrowser
+import de.kjell.zencompanion.ui.onboarding.DefaultBrowserDemo
+import de.kjell.zencompanion.ui.onboarding.OnboardingPage
+import de.kjell.zencompanion.ui.onboarding.OnboardingPrimaryButton
+import de.kjell.zencompanion.ui.onboarding.OnboardingSecondaryButton
 import de.kjell.zencompanion.ui.theme.LocalZenColors
-import de.kjell.zencompanion.ui.theme.liftCard
 
 /**
- * Material 3 What's New sheet: one short, scrollable release note with a
- * hero image, a short row of feature pills and a pinned Done button. There is
- * no close button: Done or a swipe down dismisses the sheet. All type is sized in sp so font scaling is respected; the pills
- * wrap onto more lines at large font scales and the content scrolls instead
- * of clipping.
+ * The What's New sheet: the release's notes, and for readers whose default
+ * browser is another one, the onboarding's "Make Tara your default" after
+ * them.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WhatsNewSheet(onDismiss: () -> Unit) {
-    val zen = LocalZenColors.current
+    val context = LocalContext.current
+    var onDefaultPage by rememberSaveable { mutableStateOf(false) }
+    // Read again on every return to the app, so a choice made in the Settings
+    // app counts too.
+    var isDefaultBrowser by rememberIsDefaultBrowser()
+    val requestDefaultBrowser = rememberDefaultBrowserRequest(
+        onChanged = { isDefaultBrowser = DefaultBrowser.isDefault(context) },
+    )
+    LaunchedEffect(isDefaultBrowser) {
+        if (isDefaultBrowser && onDefaultPage) onDismiss()
+    }
 
     ZenSheet(
         onDismiss = onDismiss,
         skipPartiallyExpanded = true,
+        dismissOnBackPress = !onDefaultPage,
     ) {
+        BackHandler(enabled = onDefaultPage) { onDefaultPage = false }
         Column(Modifier.fillMaxSize()) {
+            AnimatedContent(
+                targetState = onDefaultPage,
+                transitionSpec = {
+                    // The onboarding's shared X axis.
+                    val dir = if (targetState) 1 else -1
+                    (slideInHorizontally(tween(420, delayMillis = 60)) { it / 6 * dir } + fadeIn(tween(260, delayMillis = 110)))
+                        .togetherWith(slideOutHorizontally(tween(420)) { -it / 6 * dir } + fadeOut(tween(110)))
+                        .using(null)
+                },
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                label = "whatsNew",
+            ) { defaultPage ->
+                if (defaultPage) {
+                    OnboardingPage(
+                        title = stringResource(R.string.onboarding_default_title),
+                        subtitle = stringResource(R.string.onboarding_default_subtitle),
+                        art = { DefaultBrowserDemo() },
+                    )
+                } else {
+                    Notes()
+                }
+            }
             Column(
                 Modifier
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp)
+                    .padding(top = 20.dp, bottom = if (onDefaultPage) 4.dp else 16.dp),
             ) {
-                Spacer(Modifier.height(20.dp))
-
-                Text(
-                    text = stringResource(WhatsNewRelease.headlineRes),
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = zen.ink,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.semantics { heading() },
-                )
-
-                Spacer(Modifier.height(8.dp))
-
-                Text(
-                    text = stringResource(WhatsNewRelease.subtitleRes),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = zen.ink.copy(alpha = 0.65f),
-                    textAlign = TextAlign.Center,
-                )
-
-                Spacer(Modifier.height(24.dp))
-
-                Hero()
-
-                Spacer(Modifier.height(24.dp))
-
-                Features()
-
-                Spacer(Modifier.height(24.dp))
+                if (onDefaultPage) {
+                    OnboardingPrimaryButton(stringResource(R.string.onboarding_default_set), onClick = requestDefaultBrowser)
+                    OnboardingSecondaryButton(stringResource(R.string.onboarding_default_not_now), onClick = onDismiss)
+                } else {
+                    OnboardingPrimaryButton(
+                        stringResource(if (isDefaultBrowser) R.string.common_done else R.string.onboarding_continue),
+                        onClick = { if (isDefaultBrowser) onDismiss() else onDefaultPage = true },
+                    )
+                }
             }
-
-            ZenPrimaryButton(
-                text = stringResource(R.string.whats_new_done),
-                onClick = onDismiss,
-                modifier = Modifier.padding(horizontal = 24.dp).padding(top = 4.dp, bottom = 20.dp),
-            )
         }
     }
 }
 
-/**
- * The hero image, full width at its own aspect ratio. It is decorative apart
- * from one description for TalkBack.
- */
 @Composable
-private fun Hero() {
-    val description = stringResource(WhatsNewRelease.heroDescriptionRes)
-    val painter = painterResource(WhatsNewRelease.heroImageRes)
-    val size = painter.intrinsicSize
-
-    Image(
-        painter = painter,
-        contentDescription = description,
-        contentScale = ContentScale.Fit,
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(size.width / size.height)
-            .clip(RoundedCornerShape(26.dp)),
-    )
+private fun Notes() {
+    val zen = LocalZenColors.current
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp)
+            .padding(top = 16.dp),
+    ) {
+        Text(
+            stringResource(R.string.whats_new_title),
+            color = zen.ink,
+            fontSize = 30.sp,
+            lineHeight = 36.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.semantics { heading() },
+        )
+        Text(
+            stringResource(R.string.whats_new_subtitle),
+            color = zen.ink.copy(alpha = 0.62f),
+            fontSize = 16.sp,
+            lineHeight = 22.sp,
+            modifier = Modifier.padding(top = 8.dp, bottom = 28.dp),
+        )
+        // One segmented list, like the onboarding's choices.
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            val items = WhatsNewRelease.items
+            items.forEachIndexed { index, item ->
+                val top = if (index == 0) 24.dp else 6.dp
+                val bottom = if (index == items.lastIndex) 24.dp else 6.dp
+                NoteRow(item, RoundedCornerShape(top, top, bottom, bottom))
+            }
+        }
+    }
 }
 
-/** A caption and the remaining features as small pills that wrap. */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Features() {
+private fun NoteRow(item: WhatsNewItem, shape: RoundedCornerShape) {
     val zen = LocalZenColors.current
-
-    Text(
-        text = stringResource(WhatsNewRelease.featuresHeadingRes),
-        fontSize = 13.sp,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.5.sp,
-        color = zen.ink.copy(alpha = 0.65f),
-        modifier = Modifier.semantics { heading() },
-    )
-
-    Spacer(Modifier.height(10.dp))
-
-    FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(zen.cell, shape)
+            .padding(horizontal = 18.dp, vertical = 16.dp)
+            .semantics(mergeDescendants = true) {},
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(18.dp),
     ) {
-        WhatsNewRelease.items.forEach { item ->
-            Text(
-                text = stringResource(item.titleRes),
-                fontSize = 14.sp,
-                color = zen.ink,
-                modifier = Modifier
-                    .liftCard(CircleShape)
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-            )
+        Icon(item.icon, contentDescription = null, tint = zen.ink, modifier = Modifier.size(26.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(stringResource(item.title), color = zen.ink, fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold)
+            Text(stringResource(item.detail), color = zen.ink.copy(alpha = 0.65f), fontSize = 15.sp, lineHeight = 20.sp)
         }
     }
 }
