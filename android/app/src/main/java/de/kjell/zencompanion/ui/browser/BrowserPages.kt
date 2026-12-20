@@ -983,6 +983,8 @@ class BrowserPages(
     /** A page that stays is saved now: the app can end without saying so. */
     fun pageLoaded(session: PageSession) {
         session.pageFinishedAt = SystemClock.elapsedRealtime()
+        // A document that loaded ends the wait: a later WebView loads as usual.
+        session.rendererEnd = null
         store.promote(session.id, ::exit)
         saveHistory(session)
         recordVisit(session)
