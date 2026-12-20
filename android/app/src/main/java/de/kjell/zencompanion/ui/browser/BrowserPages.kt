@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.SystemClock
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -37,7 +38,9 @@ import de.kjell.zencompanion.ui.BrowserRepository
 import de.kjell.zencompanion.ui.browser.translation.PageTranslationFactory
 import de.kjell.zencompanion.ui.browser.translation.PageTranslator
 import de.kjell.zencompanion.ui.components.openURLInApp
+import de.kjell.zencompanion.ui.screens.PageProcessEnd
 import de.kjell.zencompanion.ui.screens.pageHost
+import de.kjell.zencompanion.ui.screens.pageProcessEnd
 import de.kjell.zencompanion.util.PageTitle
 import de.kjell.zencompanion.util.moveOver
 import java.io.ByteArrayInputStream
@@ -188,6 +191,16 @@ class PageSession(
     var blockingReload by mutableIntStateOf(0)
     /** A crashed renderer takes its WebView with it; a new key builds a fresh one. */
     var webViewGeneration by mutableIntStateOf(0)
+    /** When the page last reloaded by itself after its renderer ended, in elapsed realtime. */
+    var automaticReloadAt: Long? = null
+    /** When a document last finished loading in the page, in elapsed realtime. */
+    var pageFinishedAt = 0L
+    /**
+     * The page on screen lost its renderer and its next WebView loads nothing:
+     * [PageProcessEnd.RELOAD_ON_RETURN] until the app is back,
+     * [PageProcessEnd.SHOW_PANEL] until the reader reloads. Null otherwise.
+     */
+    var rendererEnd: PageProcessEnd? = null
     /** Scroll offset to put back after a reload finishes. */
     var reloadScroll: Int? = null
     /** The back and forward list while the page has no WebView. */
@@ -887,6 +900,8 @@ class BrowserPages(
         if (session.webView === view) {
             session.dismissPrompts()
             saveHistory(session)
+            // Woken again, the page loads anyway.
+            session.rendererEnd = null
             // The document goes with this view: no engine may stay holding
             // models for messages a page without a view cannot send.
             session.translation.reset()
@@ -906,6 +921,29 @@ class BrowserPages(
         session.translation.reset()
         session.webView = null
         session.webViewGeneration++
+    }
+
+    /**
+     * The renderer of the page on screen ended, before [rendererGone] builds
+     * its next WebView. [appInFront]: the app is resumed.
+     */
+    fun activeRendererEnded(session: PageSession, appInFront: Boolean): PageProcessEnd {
+        val now = SystemClock.elapsedRealtime()
+        val end = pageProcessEnd(appInFront, session.automaticReloadAt, session.pageFinishedAt, now)
+        if (end == PageProcessEnd.RELOAD_NOW) session.automaticReloadAt = now
+        session.rendererEnd = end.takeUnless { it == PageProcessEnd.RELOAD_NOW }
+        return end
+    }
+
+    /** Back in front: a page whose renderer ended while the app was away loads again. */
+    fun appResumed() {
+        val now = SystemClock.elapsedRealtime()
+        for (session in live) {
+            if (session.rendererEnd != PageProcessEnd.RELOAD_ON_RETURN) continue
+            session.rendererEnd = null
+            session.automaticReloadAt = now
+            session.webViewGeneration++
+        }
     }
 
     /**
@@ -944,6 +982,7 @@ class BrowserPages(
 
     /** A page that stays is saved now: the app can end without saying so. */
     fun pageLoaded(session: PageSession) {
+        session.pageFinishedAt = SystemClock.elapsedRealtime()
         store.promote(session.id, ::exit)
         saveHistory(session)
         recordVisit(session)

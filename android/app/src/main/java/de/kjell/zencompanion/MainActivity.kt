@@ -527,7 +527,10 @@ private fun SpacesBrowserRoot(viewModel: AppViewModel) {
                 // Start and every return to the foreground: collect tabs other
                 // devices sent while the app was away (or just now).
                 // Not while the onboarding is up: they would wait in memory only.
-                Lifecycle.Event.ON_RESUME -> if (!onboardingUp.value) viewModel.receiveSentTabs()
+                Lifecycle.Event.ON_RESUME -> {
+                    pages.appResumed()
+                    if (!onboardingUp.value) viewModel.receiveSentTabs()
+                }
                 Lifecycle.Event.ON_STOP ->
                     if ((context as? Activity)?.isChangingConfigurations != true) {
                         pages.appWentToBackground()

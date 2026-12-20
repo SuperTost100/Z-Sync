@@ -3132,6 +3132,7 @@ private fun PageStack(
     val previousId = previous?.id
     val nextId = next?.id
     val currentActive by rememberUpdatedState(active)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     // A locked page's questions wait until it is open again.
     BrowserPromptDialogs(active.takeUnless { lock.isLocked(it.privateLockId) }, requests)
     // A video on the whole display takes Back first. Composed here, inside the
@@ -3220,8 +3221,9 @@ private fun PageStack(
                         privateProfile = session.privateProfile,
                         privateLockId = session.privateLockId,
                         certificateExceptions = session.permissions,
-                        // After a crash it waits for Reload instead.
-                        initialUrl = if (state.pageError == BrowserPageError.CRASHED) {
+                        // After a crash it waits for Reload instead; after an
+                        // end in the background, for the app to come back.
+                        initialUrl = if (state.pageError == BrowserPageError.CRASHED || session.rendererEnd != null) {
                             null
                         } else {
                             state.currentUrl.ifEmpty { session.startUrl }.ifEmpty { null }
@@ -3230,7 +3232,8 @@ private fun PageStack(
                         desktopSite = state.requestsDesktopSite,
                         pageZoom = state.pageZoom,
                         pageThemeColor = state.siteThemeColor,
-                        savedHistory = { pages.takeHistory(session) },
+                        // The history would load the page too; it stays for the next view.
+                        savedHistory = { if (session.rendererEnd != null) null else pages.takeHistory(session) },
                         takePopup = { session.pendingPopup.also { session.pendingPopup = null } },
                         takeWakeLoad = { session.wakeLoad.also { session.wakeLoad = null } },
                         onWebViewCreated = { view ->
@@ -3328,7 +3331,19 @@ private fun PageStack(
                         },
                         onLoadFailed = viewModel::onPageLoadFailed,
                         onRendererGone = { url ->
-                            viewModel.onPageLoadFailed(BrowserPageError.CRASHED, url ?: state.currentUrl)
+                            // The system may have ended it for its memory: the page
+                            // on screen reloads by itself, unless it keeps ending.
+                            val end = if (session === currentActive) {
+                                pages.activeRendererEnded(
+                                    session,
+                                    appInFront = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
+                                )
+                            } else {
+                                PageProcessEnd.SHOW_PANEL
+                            }
+                            if (end == PageProcessEnd.SHOW_PANEL) {
+                                viewModel.onPageLoadFailed(BrowserPageError.CRASHED, url ?: state.currentUrl)
+                            }
                             viewModel.onLoadingChange(false)
                             // The page's own files went with its renderer.
                             requests.pageLeft(session.id)

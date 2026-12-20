@@ -57,6 +57,41 @@ internal fun browserErrorExit(currentUrl: String?, failedUrl: String?, canGoBack
     else -> BrowserErrorExit.DISMISS
 }
 
+/** What the page on screen does when its renderer ends. Same rule as the iOS `BrowserPageError.processEnded`. */
+enum class PageProcessEnd {
+    RELOAD_NOW,
+
+    /**
+     * Out of sight, the system reclaims the memory: a reload in the
+     * background would only be ended again, so it waits for the return.
+     */
+    RELOAD_ON_RETURN,
+
+    /** It ended again right after its automatic reload: the page itself is the problem, and reloading once more would loop. */
+    SHOW_PANEL,
+}
+
+/** How long after an automatic reload starts another end still counts as the same page failing. */
+internal const val PROCESS_END_LOOP_WINDOW_MS = 10_000L
+
+/**
+ * [lastAutomaticReloadAt] is when this page last reloaded by itself after an
+ * end, [pageFinishedAt] when a document last finished loading in it, both on
+ * the same clock as [now].
+ */
+internal fun pageProcessEnd(
+    appInFront: Boolean,
+    lastAutomaticReloadAt: Long?,
+    pageFinishedAt: Long,
+    now: Long,
+): PageProcessEnd = when {
+    !appInFront -> PageProcessEnd.RELOAD_ON_RETURN
+    lastAutomaticReloadAt != null &&
+        (now - lastAutomaticReloadAt < PROCESS_END_LOOP_WINDOW_MS || pageFinishedAt < lastAutomaticReloadAt) ->
+        PageProcessEnd.SHOW_PANEL
+    else -> PageProcessEnd.RELOAD_NOW
+}
+
 private const val INTERNET_DISCONNECTED = "ERR_INTERNET_DISCONNECTED"
 
 private val NO_HTTPS_ERRORS = setOf(

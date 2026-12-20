@@ -3,9 +3,11 @@ package de.kjell.zencompanion
 import android.webkit.WebViewClient
 import de.kjell.zencompanion.ui.screens.BrowserErrorExit
 import de.kjell.zencompanion.ui.screens.BrowserPageError
+import de.kjell.zencompanion.ui.screens.PageProcessEnd
 import de.kjell.zencompanion.ui.screens.browserErrorExit
 import de.kjell.zencompanion.ui.screens.isPageCertificateError
 import de.kjell.zencompanion.ui.screens.pageErrorFor
+import de.kjell.zencompanion.ui.screens.pageProcessEnd
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -92,5 +94,31 @@ class BrowserPageErrorTests {
         assertEquals(BrowserErrorExit.GO_BACK, browserErrorExit(failed, failed, canGoBack = true))
         assertEquals(BrowserErrorExit.DISMISS, browserErrorExit(failed, failed, canGoBack = false))
         assertEquals(BrowserErrorExit.DISMISS, browserErrorExit(null, failed, canGoBack = false))
+    }
+
+    @Test
+    fun aPageEndedAwayFromTheAppReloadsOnReturn() {
+        assertEquals(PageProcessEnd.RELOAD_ON_RETURN, pageProcessEnd(false, null, pageFinishedAt = 0, now = 100_000))
+        // No panel waits for the reader even right after an automatic reload.
+        assertEquals(PageProcessEnd.RELOAD_ON_RETURN, pageProcessEnd(false, 98_000, pageFinishedAt = 0, now = 100_000))
+    }
+
+    @Test
+    fun aPageEndedInTheOpenAppReloadsAtOnce() {
+        assertEquals(PageProcessEnd.RELOAD_NOW, pageProcessEnd(true, null, pageFinishedAt = 50_000, now = 100_000))
+    }
+
+    @Test
+    fun aPageEndedRightAfterItsAutomaticReloadShowsThePanel() {
+        // Within the window, even though the reload finished.
+        assertEquals(PageProcessEnd.SHOW_PANEL, pageProcessEnd(true, 100_000, pageFinishedAt = 103_000, now = 109_999))
+        // After the window, but the reload never finished.
+        assertEquals(PageProcessEnd.SHOW_PANEL, pageProcessEnd(true, 100_000, pageFinishedAt = 90_000, now = 140_000))
+    }
+
+    @Test
+    fun aLaterEndReloadsAgain() {
+        assertEquals(PageProcessEnd.RELOAD_NOW, pageProcessEnd(true, 100_000, pageFinishedAt = 103_000, now = 110_000))
+        assertEquals(PageProcessEnd.RELOAD_NOW, pageProcessEnd(true, 100_000, pageFinishedAt = 103_000, now = 3_600_000))
     }
 }
