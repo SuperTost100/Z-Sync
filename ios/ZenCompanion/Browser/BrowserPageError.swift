@@ -70,4 +70,37 @@ enum BrowserPageError: Equatable {
         }
         return canGoBack ? .goBack : .dismiss
     }
+
+    /// What the page on screen does when its web content process ends.
+    /// Same rule as the Android `pageProcessEnd`.
+    enum ProcessEnd: Equatable {
+        case reloadNow
+        /// Away from the app, iOS reclaims the memory: a reload in the
+        /// background would only be ended again, so it waits for the return.
+        case reloadOnReturn
+        /// It ended again right after its automatic reload: the page itself
+        /// is the problem, and reloading once more would loop.
+        case showPanel
+    }
+
+    /// How long after an automatic reload starts another end still counts
+    /// as the same page failing.
+    static let processEndLoopWindow: TimeInterval = 10
+
+    /// [lastAutomaticReloadAt] is when this page last reloaded by itself after
+    /// an end, [pageFinishedAt] when a document last finished loading in it,
+    /// both on the same clock as [now].
+    static func processEnded(
+        appActive: Bool,
+        lastAutomaticReloadAt: TimeInterval?,
+        pageFinishedAt: TimeInterval,
+        now: TimeInterval
+    ) -> ProcessEnd {
+        guard appActive else { return .reloadOnReturn }
+        if let reload = lastAutomaticReloadAt,
+           now - reload < processEndLoopWindow || pageFinishedAt < reload {
+            return .showPanel
+        }
+        return .reloadNow
+    }
 }

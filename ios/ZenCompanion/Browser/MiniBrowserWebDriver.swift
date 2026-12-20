@@ -1179,7 +1179,10 @@ final class MiniBrowserWebDriver: NSObject, WKNavigationDelegate, WKUIDelegate {
             guard let model = self.model else { return }
             // A page out of sight just reloads when it comes back.
             if model.host?.pageProcessDidTerminate(model) != true {
-                model.webContentProcessDidTerminate()
+                model.webContentProcessDidTerminate(
+                    appActive: UIApplication.shared.applicationState == .active,
+                    pageFinishedAt: self.pageFinishedAt
+                )
             }
         }
     }

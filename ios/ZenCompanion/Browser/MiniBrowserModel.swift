@@ -1146,6 +1146,10 @@ final class MiniBrowserModel {
         appliedPageZoom = nil
         appliedZoomWidth = nil
         reloadScrollY = nil
+        // A woken page loads anyway, and its new web view has no finished
+        // load to hold an automatic reload against.
+        stopWaitingForReturn()
+        automaticReloadAt = nil
         isLoading = false
         estimatedProgress = 0
         // The questions went with the page; dropping them answers WebKit.
@@ -2339,9 +2343,57 @@ final class MiniBrowserModel {
         failedURL = failing ?? webView?.url ?? currentURL
     }
 
-    func webContentProcessDidTerminate() {
-        pageError = .crashed
-        failedURL = webView?.url ?? currentURL
+    /// When this page last reloaded by itself after its process ended.
+    @ObservationIgnored private var automaticReloadAt: CFTimeInterval?
+    /// Set while the page waits for the app to be active again to reload.
+    @ObservationIgnored private var returnObserver: NSObjectProtocol?
+
+    /// The page's web content process ended while it was on screen.
+    /// [pageFinishedAt] is when a document last finished loading in it.
+    func webContentProcessDidTerminate(
+        appActive: Bool,
+        pageFinishedAt: CFTimeInterval,
+        now: CFTimeInterval = CACurrentMediaTime()
+    ) {
+        switch BrowserPageError.processEnded(
+            appActive: appActive,
+            lastAutomaticReloadAt: automaticReloadAt,
+            pageFinishedAt: pageFinishedAt,
+            now: now
+        ) {
+        case .reloadNow:
+            reloadAfterProcessEnd(at: now)
+        case .reloadOnReturn:
+            guard returnObserver == nil else { return }
+            returnObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.stopWaitingForReturn()
+                    self.reloadAfterProcessEnd(at: CACurrentMediaTime())
+                }
+            }
+        case .showPanel:
+            pageError = .crashed
+            failedURL = webView?.url ?? currentURL
+        }
+    }
+
+    /// The web view's own reload keeps the page's history entry. After the
+    /// process ended it may have no address left; the model still has it.
+    private func reloadAfterProcessEnd(at now: CFTimeInterval) {
+        automaticReloadAt = now
+        if webView?.url != nil {
+            webView?.reload()
+        } else if let url = pageURL {
+            load(url: url)
+        }
+    }
+
+    private func stopWaitingForReturn() {
+        if let returnObserver { NotificationCenter.default.removeObserver(returnObserver) }
+        returnObserver = nil
     }
 
     /// A new page replaced whatever failed. A document the reader's certificate

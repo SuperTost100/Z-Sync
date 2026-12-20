@@ -1232,18 +1232,55 @@ final class MiniBrowserModelTests: XCTestCase {
         XCTAssertEqual(webView.scrollView.contentOffset.y, -24)
     }
 
-    func testCrashKeepsThePageAddressAndReloadsIt() {
+    func testAnEndedPageReloadsOnceThenShowsTheCrashPanel() {
         let (model, _) = makeModel(initialURL: nil)
         let webView = FakeWebView(frame: .zero, configuration: WKWebViewConfiguration())
         let page = URL(string: "https://maps.example/route")!
         webView.stubbedURL = page
         model.webView = webView
 
-        model.webContentProcessDidTerminate()
-        model.retryFailedLoad()
+        model.webContentProcessDidTerminate(appActive: true, pageFinishedAt: 0, now: 100)
+        XCTAssertNil(model.pageError)
+        XCTAssertEqual(webView.reloads, 1)
 
+        // Ended again before that reload finished: the page itself fails.
+        model.webContentProcessDidTerminate(appActive: true, pageFinishedAt: 0, now: 104)
         XCTAssertEqual(model.pageError, .crashed)
+        XCTAssertEqual(webView.reloads, 1)
+
+        // The panel's Reload tries the page's address again.
+        model.retryFailedLoad()
         XCTAssertEqual(webView.loaded, [page])
+    }
+
+    func testAnEndedPageWithoutAnAddressLoadsTheModelsOne() {
+        let page = URL(string: "https://maps.example/route")!
+        let (model, _) = makeModel(initialURL: page)
+        let webView = FakeWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        model.webView = webView
+
+        model.webContentProcessDidTerminate(appActive: true, pageFinishedAt: 0, now: 100)
+
+        XCTAssertNil(model.pageError)
+        XCTAssertEqual(webView.reloads, 0)
+        XCTAssertEqual(webView.loaded, [page])
+    }
+
+    func testAPageEndedInTheBackgroundWaitsForTheApp() {
+        let (model, _) = makeModel(initialURL: nil)
+        let webView = FakeWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        webView.stubbedURL = URL(string: "https://maps.example/route")!
+        model.webView = webView
+
+        model.webContentProcessDidTerminate(appActive: false, pageFinishedAt: 0, now: 100)
+        XCTAssertNil(model.pageError)
+        XCTAssertEqual(webView.reloads, 0)
+
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertEqual(webView.reloads, 1)
+        // Only once: the next activation finds nothing waiting.
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertEqual(webView.reloads, 1)
     }
 
 

@@ -70,4 +70,47 @@ final class BrowserPageErrorTests: XCTestCase {
         XCTAssertEqual(BrowserPageError.exit(currentURL: failed, failedURL: failed, canGoBack: false), .dismiss)
         XCTAssertEqual(BrowserPageError.exit(currentURL: nil, failedURL: failed, canGoBack: false), .dismiss)
     }
+
+    func testAPageEndedAwayFromTheAppReloadsOnReturn() {
+        XCTAssertEqual(
+            BrowserPageError.processEnded(appActive: false, lastAutomaticReloadAt: nil, pageFinishedAt: 0, now: 100),
+            .reloadOnReturn
+        )
+        // No panel waits for the reader even right after an automatic reload.
+        XCTAssertEqual(
+            BrowserPageError.processEnded(appActive: false, lastAutomaticReloadAt: 98, pageFinishedAt: 0, now: 100),
+            .reloadOnReturn
+        )
+    }
+
+    func testAPageEndedInTheOpenAppReloadsAtOnce() {
+        XCTAssertEqual(
+            BrowserPageError.processEnded(appActive: true, lastAutomaticReloadAt: nil, pageFinishedAt: 50, now: 100),
+            .reloadNow
+        )
+    }
+
+    func testAPageEndedRightAfterItsAutomaticReloadShowsThePanel() {
+        // Within the window, even though the reload finished.
+        XCTAssertEqual(
+            BrowserPageError.processEnded(appActive: true, lastAutomaticReloadAt: 100, pageFinishedAt: 103, now: 109),
+            .showPanel
+        )
+        // After the window, but the reload never finished.
+        XCTAssertEqual(
+            BrowserPageError.processEnded(appActive: true, lastAutomaticReloadAt: 100, pageFinishedAt: 90, now: 140),
+            .showPanel
+        )
+    }
+
+    func testALaterEndReloadsAgain() {
+        XCTAssertEqual(
+            BrowserPageError.processEnded(appActive: true, lastAutomaticReloadAt: 100, pageFinishedAt: 103, now: 110),
+            .reloadNow
+        )
+        XCTAssertEqual(
+            BrowserPageError.processEnded(appActive: true, lastAutomaticReloadAt: 100, pageFinishedAt: 103, now: 3_600),
+            .reloadNow
+        )
+    }
 }
