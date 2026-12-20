@@ -543,6 +543,88 @@ final class FilterListUpdatesTests: XCTestCase {
     }
 }
 
+/// What a launch does with the lists: use the set published last time, or
+/// read and compile the lists now.
+@MainActor
+final class LaunchListsPlanTests: XCTestCase {
+    private let published = "app 1.0-15 easylist=1:2"
+    private let lists: Set<String> = ["easylist", "easyprivacy"]
+
+    private func plan(
+        publishedKey: String?,
+        diskKey: String,
+        cached: Set<String>?,
+        compiled: Set<String>,
+        cosmeticSource: String?,
+        cosmeticCompiled: Bool = true
+    ) -> ContentBlocker.LaunchListsPlan {
+        ContentBlocker.launchPlan(
+            publishedKey: publishedKey,
+            diskKey: diskKey,
+            cachedLists: cached,
+            compiledLists: compiled,
+            cosmeticSource: cosmeticSource,
+            cosmeticCompiled: cosmeticCompiled
+        )
+    }
+
+    func testUnchangedFilesUseThePublishedSet() {
+        XCTAssertEqual(
+            plan(publishedKey: published, diskKey: published, cached: lists, compiled: lists, cosmeticSource: published),
+            .usePublished(pending: false)
+        )
+    }
+
+    /// A stopped update left newer files on disk. The launch keeps the
+    /// published set and leaves the newer files to the next background.
+    func testNewerFilesStillUseThePublishedSetAndLeaveWorkPending() {
+        XCTAssertEqual(
+            plan(publishedKey: published, diskKey: published + " x", cached: lists, compiled: lists, cosmeticSource: published),
+            .usePublished(pending: true)
+        )
+    }
+
+    func testAFirstRunLoadsNow() {
+        XCTAssertEqual(
+            plan(publishedKey: nil, diskKey: published, cached: nil, compiled: [], cosmeticSource: nil),
+            .load
+        )
+    }
+
+    func testAMissingOrUnreadableCacheLoadsNow() {
+        XCTAssertEqual(
+            plan(publishedKey: published, diskKey: published, cached: nil, compiled: lists, cosmeticSource: published),
+            .load
+        )
+        XCTAssertEqual(
+            plan(publishedKey: published, diskKey: published, cached: [], compiled: lists, cosmeticSource: published),
+            .load
+        )
+    }
+
+    /// The blocked count reads the cached lists, so each must have its rules.
+    func testAListWithoutCompiledRulesLoadsNow() {
+        XCTAssertEqual(
+            plan(publishedKey: published, diskKey: published, cached: lists, compiled: ["easylist"], cosmeticSource: published),
+            .load
+        )
+    }
+
+    func testElementRulesMissingOrFromOtherFilesLoadNow() {
+        XCTAssertEqual(
+            plan(
+                publishedKey: published, diskKey: published, cached: lists, compiled: lists,
+                cosmeticSource: published, cosmeticCompiled: false
+            ),
+            .load
+        )
+        XCTAssertEqual(
+            plan(publishedKey: published, diskKey: published, cached: lists, compiled: lists, cosmeticSource: "other"),
+            .load
+        )
+    }
+}
+
 /// The parsed lists kept between launches, so a launch with unchanged files
 /// reads no list text.
 final class ParsedListsCacheTests: XCTestCase {

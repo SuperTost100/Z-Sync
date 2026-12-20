@@ -317,9 +317,10 @@ struct BlockingConfiguration: Equatable {
 }
 
 /// The app's content blocker: the switches, the parsed lists and their
-/// compiled WebKit rule lists. Lists load and compile in the background at
-/// app start; the rule lists compiled last time are used at once, so a page
-/// opened in the first moments is still protected.
+/// compiled WebKit rule lists. A launch uses the set published last time, so a
+/// page opened in the first moments is protected and nothing compiles; only a
+/// first run, or a launch without a usable set, loads the lists itself. New
+/// lists download and compile while the app is in the background.
 @MainActor
 @Observable
 final class ContentBlocker {
@@ -367,8 +368,11 @@ final class ContentBlocker {
             .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
         launchLoad = Task {
             // The lists compiled last time, at once: pages are protected from
-            // the first moment, while the current texts are read and checked.
+            // the first moment.
             await restoreCompiledLists()
+            // Newer files left by a stopped update wait for the next
+            // background: compiling them now would hold up the launch.
+            if await usePublishedLists() { return }
             await loadLists()
         }
         // Updates wait until the app leaves the screen. Compiling a changed
@@ -443,8 +447,8 @@ final class ContentBlocker {
             // it failed: the text is on disk, so only compiling was left.
             if result.changed || needsCompile { pendingLoad = true }
         }
-        // Stopped: the lists on disk compile the next time the app leaves, or
-        // at the next launch, which reads them anyway.
+        // Stopped: the lists on disk compile the next time the app leaves. A
+        // launch in between keeps the published set and finds them pending.
         guard pendingLoad, !Task.isCancelled else { return }
         if await loadLists() { pendingLoad = false }
     }
@@ -554,6 +558,59 @@ final class ContentBlocker {
 
     // MARK: - Lists
 
+    /// What a launch does with the lists.
+    enum LaunchListsPlan: Equatable {
+        /// The set published last time, as it is: no list text is read and
+        /// nothing compiles. `pending` when the files on disk are newer than
+        /// it, so the next background update compiles them.
+        case usePublished(pending: Bool)
+        /// Read and compile the lists now, as on a first run.
+        case load
+    }
+
+    /// The published set is usable when its parsed lists are on disk, every
+    /// one of them has its compiled rules, and the element rules came from the
+    /// same files. Then the blocked count and the rules in use both come from
+    /// that set. `publishedKey` is the parsed-lists key it was built from,
+    /// `diskKey` the key of the files on disk now.
+    static func launchPlan(
+        publishedKey: String?,
+        diskKey: String,
+        cachedLists: Set<String>?,
+        compiledLists: Set<String>,
+        cosmeticSource: String?,
+        cosmeticCompiled: Bool
+    ) -> LaunchListsPlan {
+        guard let publishedKey,
+              let cachedLists, !cachedLists.isEmpty,
+              cachedLists.isSubset(of: compiledLists),
+              cosmeticCompiled, cosmeticSource == publishedKey
+        else { return .load }
+        return .usePublished(pending: diskKey != publishedKey)
+    }
+
+    /// Puts the published set in use when `launchPlan` allows it. False when
+    /// the launch has to load the lists itself.
+    private func usePublishedLists() async -> Bool {
+        guard let publishedKey = preferences.string(Keys.publishedLists, scope: .standard) else { return false }
+        let (diskKey, cached) = await Task.detached(priority: .utility) {
+            (Self.parsedListsKey(), ParsedListsCache.read(Self.parsedListsFile(), key: publishedKey))
+        }.value
+        let plan = Self.launchPlan(
+            publishedKey: publishedKey,
+            diskKey: diskKey,
+            cachedLists: cached.map { Set($0.keys) },
+            compiledLists: Set(ruleLists.keys),
+            cosmeticSource: preferences.string(Keys.compiledCosmeticSource, scope: .standard),
+            cosmeticCompiled: cosmeticRuleList != nil
+        )
+        guard case let .usePublished(pending) = plan, let cached else { return false }
+        lists = cached
+        // Derived from disk, so it survives iOS ending the app in between.
+        pendingLoad = pending
+        return true
+    }
+
     /// False when it stopped or a newer load replaced it, so nothing of it
     /// was published.
     @discardableResult
@@ -631,6 +688,10 @@ final class ContentBlocker {
         }
         // A newer load started meanwhile: its results are the ones to publish.
         guard generation == loadGeneration else { return false }
+        // Dropped before the rules change and set again once the parsed lists
+        // on disk match them, so a launch never pairs one set's count with
+        // another set's rules.
+        preferences.remove(Keys.publishedLists, scope: .standard)
         lists = loaded
         for (id, ruleList) in compiled {
             ruleLists[id] = ruleList
@@ -648,10 +709,16 @@ final class ContentBlocker {
         needsCompile = compileFailed
         // Written once the lists are in use. A load missing a list whose file
         // is there but could not be read is not kept: the next launch reads it.
+        var cacheMatches = cached != nil
         if cached == nil, readAll {
-            _ = await Task.detached(priority: .utility) { [parsedLists] in
+            cacheMatches = await Task.detached(priority: .utility) { [parsedLists] in
                 ParsedListsCache.write(Self.parsedListsFile(), key: cacheKey, lists: parsedLists)
             }.value
+        }
+        // A failed compile kept older rules for a list whose new parse is in
+        // the cache: that set is not one a launch may use as it is.
+        if cacheMatches, !compileFailed {
+            preferences.setString(cacheKey, Keys.publishedLists, scope: .standard)
         }
         // Old versions go only once the new ones are in use, so a failed
         // compile leaves the previous rules active and on disk.
@@ -960,6 +1027,10 @@ final class ContentBlocker {
         /// The parsed-lists key of the files the compiled element rules came
         /// from: while it matches, a launch reads none of the list texts.
         static let compiledCosmeticSource = "content_blocking_compiled_cosmetic_source"
+        /// The parsed-lists key of the files the published set came from: the
+        /// lists in use, their compiled rules and the parsed-lists cache. A
+        /// launch uses that set even when the files on disk are newer.
+        static let publishedLists = "content_blocking_published_lists"
     }
 
     private func loadSettings() -> ContentBlockingSettings {
