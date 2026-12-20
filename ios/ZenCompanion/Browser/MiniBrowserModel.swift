@@ -2382,11 +2382,12 @@ final class MiniBrowserModel {
         }
     }
 
-    /// The web view's own reload keeps the page's history entry. After the
-    /// process ended it may have no address left; the model still has it.
+    /// The web view's own reload keeps the page's history entry, even when the
+    /// ended process left it no address. A load of the model's address would
+    /// add a second entry, so it is only for a web view with no entry at all.
     private func reloadAfterProcessEnd(at now: CFTimeInterval, address: URL? = nil) {
         automaticReloadAt = now
-        if webView?.url != nil {
+        if webView?.url != nil || webView?.hasCurrentHistoryItem == true {
             webView?.reload()
         } else if let url = address ?? pageURL {
             load(url: url)
@@ -3064,4 +3065,11 @@ private enum SearchSuggestionSession {
         config.httpCookieAcceptPolicy = .never
         return URLSession(configuration: config)
     }()
+}
+
+extension WKWebView {
+    /// Whether the history still has an entry for the page on screen. After
+    /// its process ends WebKit reports no address, but the entry stays.
+    /// `@objc` so the tests' fake web view can override it.
+    @objc var hasCurrentHistoryItem: Bool { backForwardList.currentItem != nil }
 }

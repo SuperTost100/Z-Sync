@@ -1266,6 +1266,21 @@ final class MiniBrowserModelTests: XCTestCase {
         XCTAssertEqual(webView.loaded, [page])
     }
 
+    func testAnEndedPageThatKeptItsHistoryEntryReloadsIt() {
+        let page = URL(string: "https://maps.example/route")!
+        let (model, _) = makeModel(initialURL: page)
+        let webView = FakeWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        // After the end WebKit reports no address but keeps the entry, so a
+        // load of the address would add a second entry and a Back to it.
+        webView.stubbedHasCurrentHistoryItem = true
+        model.webView = webView
+
+        model.webContentProcessDidTerminate(appActive: true, pageFinishedAt: 0, now: 100)
+
+        XCTAssertEqual(webView.reloads, 1)
+        XCTAssertEqual(webView.loaded, [])
+    }
+
     func testAPageEndedInTheBackgroundWaitsForTheApp() {
         let (model, _) = makeModel(initialURL: nil)
         let webView = FakeWebView(frame: .zero, configuration: WKWebViewConfiguration())
@@ -1810,6 +1825,7 @@ private final class FakeWebView: WKWebView {
     var stubbedURL: URL?
     var stubbedCanGoBack = false
     var stubbedIsLoading = false
+    var stubbedHasCurrentHistoryItem = false
     private(set) var loaded: [URL] = []
     private(set) var wentBack = 0
     private(set) var reloads = 0
@@ -1817,6 +1833,7 @@ private final class FakeWebView: WKWebView {
     override var url: URL? { stubbedURL }
     override var canGoBack: Bool { stubbedCanGoBack }
     override var isLoading: Bool { stubbedIsLoading }
+    override var hasCurrentHistoryItem: Bool { stubbedHasCurrentHistoryItem }
 
     override func load(_ request: URLRequest) -> WKNavigation? {
         if let url = request.url { loaded.append(url) }
