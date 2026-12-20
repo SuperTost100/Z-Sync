@@ -2365,13 +2365,15 @@ final class MiniBrowserModel {
             reloadAfterProcessEnd(at: now)
         case .reloadOnReturn:
             guard returnObserver == nil else { return }
+            // WebKit clears the ended page's address before the return.
+            let address = pageURL
             returnObserver = NotificationCenter.default.addObserver(
                 forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.stopWaitingForReturn()
-                    self.reloadAfterProcessEnd(at: CACurrentMediaTime())
+                    self.reloadAfterProcessEnd(at: CACurrentMediaTime(), address: address)
                 }
             }
         case .showPanel:
@@ -2382,11 +2384,11 @@ final class MiniBrowserModel {
 
     /// The web view's own reload keeps the page's history entry. After the
     /// process ended it may have no address left; the model still has it.
-    private func reloadAfterProcessEnd(at now: CFTimeInterval) {
+    private func reloadAfterProcessEnd(at now: CFTimeInterval, address: URL? = nil) {
         automaticReloadAt = now
         if webView?.url != nil {
             webView?.reload()
-        } else if let url = pageURL {
+        } else if let url = address ?? pageURL {
             load(url: url)
         }
     }

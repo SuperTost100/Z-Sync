@@ -1283,6 +1283,21 @@ final class MiniBrowserModelTests: XCTestCase {
         XCTAssertEqual(webView.reloads, 1)
     }
 
+    func testAPageEndedInTheBackgroundKeepsItsAddressForTheReturn() {
+        let (model, _) = makeModel(initialURL: nil)
+        let webView = FakeWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        let page = URL(string: "https://maps.example/route")!
+        model.webView = webView
+        model.updateCurrentURL(page)
+
+        model.webContentProcessDidTerminate(appActive: false, pageFinishedAt: 0, now: 100)
+        // WebKit then publishes the ended page's address as nil.
+        model.updateCurrentURL(nil)
+
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertEqual(webView.loaded, [page])
+    }
+
 
     // MARK: - History
 
